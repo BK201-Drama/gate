@@ -11,6 +11,10 @@ const template = path.resolve(
   "../templates/run-gate.mjs",
 );
 
+// The caller's git settings must not leak into the throwaway repositories.
+for (const key of Object.keys(process.env))
+  if (key.startsWith("GIT_")) delete process.env[key];
+
 const author = {
   GIT_AUTHOR_NAME: "gate",
   GIT_AUTHOR_EMAIL: "gate@local",
@@ -78,25 +82,11 @@ test("cursor harness does not repeat a tree it already checked", () => {
   assert.equal(once.status, 0);
   assert.equal(once.stdout.trim(), "{}");
   const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" });
-  assert.notEqual(head.status, 0, "hooks must not commit without --publish");
+  assert.notEqual(head.status, 0, "hooks must not commit");
   fs.rmSync(path.join(dir, "GATE.report.json"));
   const twice = runNode(dir, ["scripts/run-gate.mjs", "--harness", "cursor"]);
   assert.equal(twice.stdout.trim(), "{}");
   assert.equal(fs.existsSync(path.join(dir, "GATE.report.json")), false);
-});
-
-test("publish commits only after the full gate passes", () => {
-  const publish = ["scripts/run-gate.mjs", "--harness", "cursor", "--publish"];
-  const subject = (dir: string) =>
-    spawnSync("git", ["log", "-1", "--format=%s"], { cwd: dir, encoding: "utf8" });
-  const passing = project('node -e "process.exit(0)"');
-  runNode(passing, [...publish, "--arch-only"]);
-  assert.notEqual(subject(passing).status, 0);
-  runNode(passing, publish);
-  assert.match(subject(passing).stdout, /passed arch and e2e/);
-  const failing = project('node -e "process.exit(1)"');
-  runNode(failing, publish);
-  assert.notEqual(subject(failing).status, 0);
 });
 
 test("arch-only skips acceptance and keeps its own report", () => {
@@ -110,7 +100,7 @@ test("arch-only skips acceptance and keeps its own report", () => {
   assert.equal(fs.existsSync(path.join(dir, "GATE.report.json")), false);
 });
 
-test("hook templates run the fast tier and never publish", () => {
+test("hook templates run the fast tier and never ship", () => {
   const templates = path.dirname(template);
   for (const name of [
     "claude-settings.json",
@@ -120,7 +110,7 @@ test("hook templates run the fast tier and never publish", () => {
   ]) {
     const text = fs.readFileSync(path.join(templates, name), "utf8");
     assert.match(text, /--arch-only/, name);
-    assert.doesNotMatch(text, /--publish/, name);
+    assert.doesNotMatch(text, /ship|push/, name);
   }
 });
 
@@ -145,28 +135,14 @@ test("editing an already changed file is checked again", () => {
 
 test("an unchanged failure goes quiet after three strikes", () => {
   const dir = project('node -e "process.exit(1)"');
+  // Codex on Windows leaves git config variables without their values.
+  const broken = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper" };
   const stop = () =>
-    runNode(dir, ["scripts/run-gate.mjs", "--harness", "cursor"]).stdout;
+    runNode(dir, ["scripts/run-gate.mjs", "--harness", "cursor"], broken).stdout;
   assert.match(stop(), /attempts=1/);
   assert.match(stop(), /attempts=2/);
   assert.match(stop(), /已失败 3 次/);
   assert.equal(stop().trim(), "{}");
-});
-
-test("publish leaves secret files unstaged", () => {
-  const dir = project('node -e "process.exit(0)"');
-  fs.writeFileSync(path.join(dir, ".env"), "TOKEN=nope\n");
-  fs.writeFileSync(path.join(dir, "note.txt"), "ok\n");
-  const result = runNode(dir, [
-    "scripts/run-gate.mjs",
-    "--harness",
-    "cursor",
-    "--publish",
-  ]);
-  assert.match(result.stdout, /未纳入提交：\.env/);
-  const files = spawnSync("git", ["ls-files"], { cwd: dir, encoding: "utf8" });
-  assert.match(files.stdout, /note\.txt/);
-  assert.doesNotMatch(files.stdout, /(^|\n)\.env(\n|$)/);
 });
 
 test("a nested commit does not run the checks again", () => {

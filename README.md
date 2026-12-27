@@ -21,6 +21,16 @@ gate init --install
 
 `GATE.md` 里只有长期检查命令，不写这一次要做什么。
 
+## 推送
+
+不开 PR。提交后运行：
+
+```bash
+npm run ship
+```
+
+依次跑完整 gate、密钥扫描、Codex 只读审查，全部通过才推送审查过的那个提交。任何一步失败都不推送。`npm run ship -- --dry-run` 只审不推。连续打回 3 次后停下，由人决定是否用 `--again` 重审。
+
 ## 使用
 
 1. 在 Multica 创建 issue，例如标题「用户能完成预约」。

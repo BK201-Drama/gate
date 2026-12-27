@@ -64,6 +64,13 @@ export function initProject(
   );
   write(
     cwd,
+    "scripts/ship.mjs",
+    fs.readFileSync(path.join(templateRoot, "ship.mjs")),
+    options.force,
+    written,
+  );
+  write(
+    cwd,
     "scripts/install-git-hook.mjs",
     fs.readFileSync(path.join(templateRoot, "install-git-hook.mjs")),
     options.force,
@@ -167,6 +174,7 @@ function mergePackage(cwd: string, kind: InitKind, written: string[]): void {
           arch: "node scripts/arch.mjs",
           e2e: "playwright test",
           gate: "node scripts/run-gate.mjs",
+          ship: "node scripts/ship.mjs",
           prepare: "node scripts/install-git-hook.mjs",
           dev: 'echo "add a dev server on 127.0.0.1:4173" && exit 1',
         }
@@ -174,6 +182,7 @@ function mergePackage(cwd: string, kind: InitKind, written: string[]): void {
           arch: "node scripts/arch.mjs",
           e2e: "node e2e/usage-path.mjs",
           gate: "node scripts/run-gate.mjs",
+          ship: "node scripts/ship.mjs",
           prepare: "node scripts/install-git-hook.mjs",
         };
   const devDependencies =
@@ -292,9 +301,9 @@ try {
 function agentsMd(gate: string, kind: InitKind): string {
   return `# 本地 AI 代码流水线
 
-这个仓库有 \`GATE.md\`。不论使用哪一个 AI、平台或 harness，改完都要走过 gate。Cursor、Claude Code 和 Codex 的停止钩子，以及 git 提交钩子，都会运行 \`node scripts/run-gate.mjs --arch-only\`，只查架构。报告完成前自己运行 \`npm run gate\`，它会再跑验收；CI 也跑这一层。失败报告回到当前会话；按原文改，最多 3 轮，不要问人。第 3 轮仍失败，把报告留给人，不要再改。
+这个仓库有 \`GATE.md\`。不论使用哪一个 AI、平台或 harness，改完都要走过 gate。Cursor、Claude Code 和 Codex 的停止钩子，以及 git 提交钩子，都会运行 \`node scripts/run-gate.mjs --arch-only\`，只查架构；\`npm run gate\` 会再跑验收。失败报告回到当前会话；按原文改，最多 3 轮，不要问人。第 3 轮仍失败，把报告留给人，不要再改。
 
-钩子不提交，也不推送。只有人明确要求时，才运行 \`node scripts/run-gate.mjs --harness <名称> --publish\`：全部检查通过后提交当前分支，有 \`origin\` 则推送。
+不开 PR。改动完成后，用能说明改动的信息提交，再运行 \`npm run ship\`：它跑完整 gate、扫描密钥，另开一个只读会话做 AI 审查，通过后推送当前分支。被打回就按结论修改、提交、再运行；打回 3 次后把结论告诉用户。不要直接 \`git push\`，不要自己使用 \`--again\`。
 
 ${acceptanceLine(kind)}
 
@@ -307,7 +316,7 @@ ${acceptanceLine(kind)}
 function claudeMd(kind: InitKind): string {
   return `# 自发跑通
 
-对话里接到实现或修改请求后，自己改代码，运行 \`npm run gate\`，然后停。停止钩子只复查架构。失败报告回到这个会话时按原文改，最多 3 轮。
+对话里接到实现或修改请求后，自己改代码并提交，运行 \`npm run ship\`，然后停。停止钩子只复查架构。失败报告回到这个会话时按原文改，最多 3 轮。
 
 ${acceptanceLine(kind)}
 `;
@@ -325,7 +334,7 @@ description: 对话里改完代码后自己跑架构检查和验收，按失败�
 alwaysApply: true
 ---
 
-遵守 \`AGENTS.md\` 和 \`CLAUDE.md\`。人在对话里提出改动后，自己实现，运行 \`npm run gate\`，然后停。停止钩子只复查架构。失败报告回到这个会话时按原文改，最多 3 轮，不要询问人。
+遵守 \`AGENTS.md\` 和 \`CLAUDE.md\`。人在对话里提出改动后，自己实现并提交，运行 \`npm run ship\`，然后停。停止钩子只复查架构。失败报告回到这个会话时按原文改，最多 3 轮，不要询问人。
 
 ${acceptanceLine(kind)}
 不要用单元测试代替验收。
