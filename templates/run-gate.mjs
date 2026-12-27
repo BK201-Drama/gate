@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +7,9 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const harnessFlag = process.argv.indexOf("--harness");
 const harness = harnessFlag >= 0 ? process.argv[harnessFlag + 1] : "";
+const archOnly = process.argv.includes("--arch-only");
+
+if (process.env.GATE_CHECKED === "1") process.exit(0);
 
 function emit(followup, exitCode = 0) {
   if (!harness) {
@@ -66,13 +70,49 @@ function porcelain() {
       (line) =>
         line &&
         !line.includes(".gate/") &&
-        !line.includes("GATE.report.json"),
+        !line.includes("GATE.report.json") &&
+        !line.includes("GATE.arch.report.json"),
     )
     .join("\n");
 }
 
+// Identity of what gets checked: HEAD plus the bytes of every changed file.
+// Status lines alone stay the same when an already modified file is edited again.
+function fingerprint() {
+  const status = git([
+    "status",
+    "--porcelain",
+    "-z",
+    "--no-renames",
+    "--untracked-files=all",
+  ]);
+  if ((status.status ?? 1) !== 0) return null;
+  const hash = createHash("sha256");
+  hash.update(git(["rev-parse", "--verify", "-q", "HEAD"]).stdout ?? "");
+  for (const entry of (status.stdout ?? "").split("\0")) {
+    const file = entry.slice(3);
+    if (
+      !file ||
+      file.includes(".gate/") ||
+      file.endsWith("GATE.report.json") ||
+      file.endsWith("GATE.arch.report.json")
+    )
+      continue;
+    let content = "absent";
+    try {
+      content = createHash("sha256")
+        .update(fs.readFileSync(path.join(root, file)))
+        .digest("hex");
+    } catch {
+      // Deleted files and nested repositories have no bytes to read.
+    }
+    hash.update(`\0${entry}\0${content}`);
+  }
+  return hash.digest("hex");
+}
+
 function stampPath() {
-  return path.join(root, ".gate", "stamp.json");
+  return path.join(root, ".gate", archOnly ? "stamp-arch.json" : "stamp.json");
 }
 
 function readStamp() {
@@ -86,6 +126,70 @@ function readStamp() {
 function writeStamp(stamp) {
   fs.mkdirSync(path.dirname(stampPath()), { recursive: true });
   fs.writeFileSync(stampPath(), `${JSON.stringify(stamp)}\n`);
+}
+
+function git(args, env = process.env) {
+  return spawnSync("git", args, { cwd: root, encoding: "utf8", env });
+}
+
+function pathFromStatus(line) {
+  const body = line.slice(3).trim();
+  const renamed = body.split(" -> ").pop() ?? body;
+  return renamed.replaceAll('"', "");
+}
+
+function isSecret(file) {
+  const base = path.basename(file);
+  return (
+    base === ".env" ||
+    base.startsWith(".env.") ||
+    base === "credentials.json" ||
+    base === "id_rsa" ||
+    base.endsWith(".pem")
+  );
+}
+
+function publish() {
+  const lines = (porcelain() ?? "").split("\n").filter(Boolean);
+  if (lines.length === 0) return "没有需要提交的改动";
+  const skipped = [];
+  const files = [];
+  for (const line of lines) {
+    const file = pathFromStatus(line);
+    if (isSecret(file)) skipped.push(file);
+    else files.push(file);
+  }
+  if (files.length === 0) {
+    return `未提交：${skipped.join(", ")} 看起来是凭证`;
+  }
+  const add = git(["add", "--", ...files]);
+  if ((add.status ?? 1) !== 0) {
+    return `git add 失败\n${add.stderr || add.stdout || ""}`.slice(-1500);
+  }
+  const commit = git(
+    ["commit", "-m", "gate: keep the changes that passed arch and e2e"],
+    { ...process.env, GATE_CHECKED: "1" },
+  );
+  if ((commit.status ?? 1) !== 0) {
+    return `git commit 失败\n${commit.stderr || commit.stdout || ""}`.slice(
+      -1500,
+    );
+  }
+  const hash = (git(["rev-parse", "--short", "HEAD"]).stdout ?? "").trim();
+  const branch = (
+    git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout ?? ""
+  ).trim();
+  const remotes = (git(["remote"]).stdout ?? "").split(/\r?\n/);
+  let pushNote = "没有远程，未推送";
+  if (remotes.includes("origin") && branch && branch !== "HEAD") {
+    const push = git(["push", "origin", branch]);
+    pushNote =
+      (push.status ?? 1) === 0
+        ? `已推送 origin/${branch}`
+        : `提交已在本地，推送失败\n${(push.stderr || push.stdout || "").slice(-1500)}`;
+  }
+  const skipNote = skipped.length ? `\n未纳入提交：${skipped.join(", ")}` : "";
+  return `已提交 ${hash}\n${pushNote}${skipNote}`;
 }
 
 function run(command) {
@@ -111,45 +215,92 @@ async function readInput() {
 }
 
 const input = await readInput();
-if (harness === "cursor" && input.status && input.status !== "completed") emit("");
+if (harness === "cursor" && input.status && input.status !== "completed")
+  emit("");
 
 const card = loadCommands();
 if (!card) emit("");
 if (card.architecture.length === 0 || card.acceptance.length === 0) {
-  emit("gate 被拒绝：GATE.md 的 architecture 和 acceptance 都不能空。不要改代码，把这句话告诉用户。", 2);
+  emit(
+    "gate 被拒绝：GATE.md 的 architecture 和 acceptance 都不能空。不要改代码，把这句话告诉用户。",
+    2,
+  );
 }
 
-const before = porcelain();
+const before = fingerprint();
 const stamp = readStamp();
-if (harness && before !== null && stamp && stamp.fingerprint === before) emit("");
+// A failed tree is checked again until its third strike has been reported;
+// after that, stay quiet until the content changes.
+if (
+  harness &&
+  before !== null &&
+  stamp?.fingerprint === before &&
+  (stamp.passed || stamp.strikes >= 3)
+)
+  emit("");
 
 const architecture = card.architecture.map(run);
-const acceptance = card.acceptance.map(run);
-const passed = [...architecture, ...acceptance].every((step) => step.exitCode === 0);
+// Fast tier: the stop hook gates architecture only. Acceptance (e2e) belongs to
+// the full tier — `gate check`, CI, or an explicit `npm run gate`.
+const acceptance = archOnly ? [] : card.acceptance.map(run);
+const passed = [...architecture, ...acceptance].every(
+  (step) => step.exitCode === 0,
+);
 const strikes = passed ? 0 : (stamp?.strikes ?? 0) + 1;
-const report = { passed, attempts: strikes, architecture, acceptance };
-fs.writeFileSync(path.join(root, "GATE.report.json"), `${JSON.stringify(report, null, 2)}\n`);
-const after = porcelain();
-writeStamp({ fingerprint: after ?? before, strikes, passed });
+const report = archOnly
+  ? { passed, attempts: strikes, archOnly: true, architecture }
+  : { passed, attempts: strikes, architecture, acceptance };
+fs.writeFileSync(
+  path.join(root, archOnly ? "GATE.arch.report.json" : "GATE.report.json"),
+  `${JSON.stringify(report, null, 2)}\n`,
+);
+// Publishing is opt-in (`--publish`); hooks never commit on their own.
+const publishNote =
+  passed && harness && !archOnly && process.argv.includes("--publish")
+    ? publish()
+    : "";
+// Stamp the tree that was checked, so edits made during the run are not skipped.
+writeStamp({
+  fingerprint: publishNote ? fingerprint() : before,
+  strikes,
+  passed,
+});
 
-const failed = [...architecture, ...acceptance].filter((step) => step.exitCode !== 0);
+const failed = [...architecture, ...acceptance].filter(
+  (step) => step.exitCode !== 0,
+);
 const summary = [
   `passed=${passed} attempts=${strikes}`,
   ...[...architecture, ...acceptance].map(
-    (step) => `${step.exitCode === 0 ? "通过" : "失败"} ${step.command} 退出码 ${step.exitCode}`,
+    (step) =>
+      `${step.exitCode === 0 ? "通过" : "失败"} ${step.command} 退出码 ${step.exitCode}`,
   ),
 ].join("\n");
 
 if (passed) {
-  emit(`gate 已通过。用中文把下面的报告告诉用户。不要改代码。\n${summary}`, 0);
+  const needsAttention =
+    publishNote.startsWith("git ") ||
+    publishNote.includes("推送失败") ||
+    publishNote.includes("未纳入提交");
+  if (!needsAttention) emit("");
+  emit(
+    `gate 已通过，但提交或推送没有完成。用中文把下面的报告告诉用户。不要改代码。\n${summary}\n${publishNote}`,
+    0,
+  );
 }
 if (strikes >= 3) {
   emit(
-    `gate 已失败 ${strikes} 次。用中文把报告告诉用户，不要再改代码。\n${summary}\n${failed.map((step) => step.output).join("\n").slice(-4000)}`,
+    `gate 已失败 ${strikes} 次。用中文把报告告诉用户，不要再改代码。\n${summary}\n${failed
+      .map((step) => step.output)
+      .join("\n")
+      .slice(-4000)}`,
     1,
   );
 }
 emit(
-  `gate 失败。按下面原文改，不要放宽 GATE.md 里的命令，也不要改规则来放水。改完就停。\n${summary}\n${failed.map((step) => step.output).join("\n").slice(-4000)}`,
+  `gate 失败。按下面原文改，不要放宽 GATE.md 里的命令，也不要改规则来放水。改完就停。\n${summary}\n${failed
+    .map((step) => step.output)
+    .join("\n")
+    .slice(-4000)}`,
   1,
 );
