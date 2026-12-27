@@ -97,7 +97,13 @@ if (fs.existsSync(edit)) fs.writeFileSync("a.txt", "changed during review");
         cwd: dir,
         encoding: "utf8",
         // Codex on Windows leaves git config variables without their values.
-        env: { ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper" },
+        // GATE_CHECKED must not let ship skip its own gate run.
+        env: {
+          ...env,
+          GATE_CHECKED: "1",
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "credential.helper",
+        },
       });
       return { code: result.status, text: `${result.stdout}${result.stderr}` };
     },
@@ -172,6 +178,16 @@ test("a failing gate stops before the review", () => {
   p.reply(pass);
   p.commit("a.txt", "broken");
   assert.equal(p.ship().code, 1);
+  assert.equal(p.calls(), 0);
+  assert.equal(p.pushed(), false);
+});
+
+test("a project without GATE.md is never pushed", () => {
+  const p = project();
+  p.reply(pass);
+  p.git("rm", "-q", "GATE.md");
+  p.commit("a.txt", "v1");
+  assert.equal(p.ship().code, 2);
   assert.equal(p.calls(), 0);
   assert.equal(p.pushed(), false);
 });

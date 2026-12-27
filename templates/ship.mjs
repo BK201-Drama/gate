@@ -185,6 +185,9 @@ function describe(result) {
   return [result.summary, ...lines].join("\n");
 }
 
+// run-gate exits 0 when there is nothing to check; that must not count as a pass.
+if (!fs.existsSync(path.join(root, "GATE.md")))
+  stop(2, "未推送：没有 GATE.md，无法确认改动通过检查。");
 const branch = must("当前不在分支上", "symbolic-ref", "--short", "HEAD");
 if (must("读不到工作区状态", "status", "--porcelain", "--untracked-files=no"))
   stop(2, "未推送：还有未提交的改动。先用能说明改动的信息提交，再运行。");
@@ -216,6 +219,8 @@ if (result?.verdict !== "pass") {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 100_000_000,
+    // An inherited GATE_CHECKED=1 would make the gate exit 0 without checking.
+    env: { ...process.env, GATE_CHECKED: "" },
   });
   if (gate.status !== 0)
     stop(1, `未推送：gate 没有通过。\n${`${gate.stdout ?? ""}${gate.stderr ?? ""}`.slice(-4000)}`);
