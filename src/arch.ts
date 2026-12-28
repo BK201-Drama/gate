@@ -178,7 +178,7 @@ function resolveAlias(
 }
 
 // ---------- JS / TS ----------
-const JS_EXT = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
+const JS_EXT = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
 
 function resolveJsFile(base: string): string | null {
   const swapped = base.replace(/\.(js|mjs|cjs|jsx)$/, "");
@@ -192,21 +192,214 @@ function resolveJsFile(base: string): string | null {
   return found && EXT.js.test(found) ? found : null;
 }
 
-function resolveJs(fromFile: string, spec: string, aliases: AliasMap, root: string): string | null {
+type JsPackage = {
+  dir: string;
+  entry: string | null;
+  exports: Record<string, string> | null;
+};
+
+type JsContext = {
+  root: string;
+  aliases: AliasMap;
+  /** tsconfig/jsconfig baseUrl directories, only when baseUrl is written explicitly. */
+  baseUrls: string[];
+  packages: Map<string, JsPackage>;
+  importsFor: (file: string) => { dir: string; map: Record<string, string> } | null;
+};
+
+function readJsonLoose(file: string): Record<string, unknown> | null {
+  try {
+    let raw = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+    raw = raw.replace(/"(?:\\.|[^"\\])*"|\/\/.*$|\/\*[\s\S]*?\*\//gm, (m) => (m.startsWith('"') ? m : ""));
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Pick one file target from an exports/imports value (string, array or condition object). */
+function exportTarget(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = exportTarget(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    for (const key of ["source", "import", "default", "require", "node", "module", "types"]) {
+      if (key in record) {
+        const found = exportTarget(record[key]);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+function exportMap(value: unknown): Record<string, string> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (!keys.some((key) => key.startsWith("."))) return null;
+  const out: Record<string, string> = {};
+  for (const key of keys) {
+    const target = exportTarget(record[key]);
+    if (target) out[key] = target;
+  }
+  return out;
+}
+
+function nearestPackageDir(fromFile: string, root: string): string | null {
+  let dir = path.dirname(fromFile);
+  const stop = path.resolve(root);
+  for (;;) {
+    if (fs.existsSync(path.join(dir, "package.json"))) return path.resolve(dir);
+    if (path.resolve(dir) === stop) return null;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+function loadJsContext(root: string, aliases: AliasMap): JsContext {
+  const baseUrls: string[] = [];
+  for (const name of ["tsconfig.json", "jsconfig.json"]) {
+    const file = path.join(root, name);
+    if (!fs.existsSync(file)) continue;
+    const parsed = readJsonLoose(file) as { compilerOptions?: { baseUrl?: string } } | null;
+    const baseUrl = parsed?.compilerOptions?.baseUrl;
+    if (typeof baseUrl === "string") {
+      const resolved = path.resolve(root, baseUrl);
+      if (!baseUrls.includes(resolved)) baseUrls.push(resolved);
+    }
+  }
+
+  const packages = new Map<string, JsPackage>();
+  const importsByDir = new Map<string, Record<string, string>>();
+  for (const file of walkAll(root)) {
+    if (path.basename(file) !== "package.json") continue;
+    const parsed = readJsonLoose(file) as {
+      name?: string;
+      main?: string;
+      module?: string;
+      exports?: unknown;
+      imports?: Record<string, unknown>;
+    } | null;
+    if (!parsed) continue;
+    const dir = path.resolve(path.dirname(file));
+    if (parsed.imports && typeof parsed.imports === "object") {
+      const map: Record<string, string> = {};
+      for (const [key, value] of Object.entries(parsed.imports)) {
+        const target = exportTarget(value);
+        if (key.startsWith("#") && target && !target.startsWith("#")) map[key] = target;
+      }
+      importsByDir.set(dir, map);
+    }
+    if (typeof parsed.name !== "string" || !parsed.name) continue;
+    const exportsValue = parsed.exports;
+    const exports = exportMap(exportsValue);
+    let entryTarget: string | null = null;
+    if (typeof exportsValue === "string") entryTarget = exportsValue;
+    else if (exports) entryTarget = exports["."] ?? null;
+    else if (exportsValue && typeof exportsValue === "object") entryTarget = exportTarget(exportsValue);
+    else entryTarget = parsed.module ?? parsed.main ?? null;
+    const entry = entryTarget
+      ? resolveJsFile(path.resolve(dir, entryTarget))
+      : (resolveJsFile(path.join(dir, "index")) ?? resolveJsFile(path.join(dir, "src", "index")));
+    if (!packages.has(parsed.name)) packages.set(parsed.name, { dir, entry, exports });
+  }
+
+  const importsFor = (fromFile: string) => {
+    const dir = nearestPackageDir(fromFile, root) ?? path.resolve(root);
+    const map = importsByDir.get(dir);
+    return map ? { dir, map } : null;
+  };
+
+  return { root, aliases, baseUrls, packages, importsFor };
+}
+
+function matchStar(pattern: string, spec: string): string | null {
+  const star = pattern.indexOf("*");
+  if (star < 0) return null;
+  const prefix = pattern.slice(0, star);
+  const suffix = pattern.slice(star + 1);
+  if (!spec.startsWith(prefix) || !spec.endsWith(suffix)) return null;
+  if (spec.length < prefix.length + suffix.length) return null;
+  return spec.slice(prefix.length, spec.length - suffix.length);
+}
+
+function resolveJsExport(pkg: JsPackage, subpath: string): string | null {
+  if (!pkg.exports) return null;
+  const key = "./" + subpath;
+  const direct = pkg.exports[key];
+  if (direct) return resolveJsFile(path.resolve(pkg.dir, direct));
+  for (const [pattern, target] of Object.entries(pkg.exports)) {
+    const middle = matchStar(pattern, key);
+    if (middle !== null) return resolveJsFile(path.resolve(pkg.dir, target.replace("*", middle)));
+  }
+  return null;
+}
+
+function resolveJsBare(fromFile: string, spec: string, ctx: JsContext): string | null {
+  // Node subpath imports: "#internal/x", declared in the nearest package.json "imports".
+  if (spec.startsWith("#")) {
+    const found = ctx.importsFor(fromFile);
+    if (!found) return null;
+    const direct = found.map[spec];
+    if (direct) return resolveJsFile(path.resolve(found.dir, direct));
+    for (const [pattern, target] of Object.entries(found.map)) {
+      const middle = matchStar(pattern, spec);
+      if (middle !== null) return resolveJsFile(path.resolve(found.dir, target.replace("*", middle)));
+    }
+    return null;
+  }
+
+  // Workspace or self package names: "pkg", "@scope/pkg", "@scope/pkg/sub".
+  const parts = spec.split("/");
+  const name = spec.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  const pkg = ctx.packages.get(name);
+  if (pkg) {
+    const subpath = parts.slice(name.split("/").length).join("/");
+    if (!subpath) return pkg.entry;
+    return (
+      resolveJsExport(pkg, subpath) ??
+      resolveJsFile(path.resolve(pkg.dir, subpath)) ??
+      resolveJsFile(path.resolve(pkg.dir, "src", subpath))
+    );
+  }
+
+  // An explicit baseUrl lets non-relative specifiers resolve from that directory.
+  for (const base of ctx.baseUrls) {
+    const hit = resolveJsFile(path.resolve(base, spec));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function resolveJs(fromFile: string, spec: string, ctx: JsContext): string | null {
   if (spec.startsWith(".")) {
     return resolveJsFile(path.resolve(path.dirname(fromFile), spec));
   }
-  return resolveAlias(root, spec, aliases, resolveJsFile);
+  const alias = resolveAlias(ctx.root, spec, ctx.aliases, resolveJsFile);
+  if (alias) return alias;
+  if (spec.startsWith("/") || /^[a-z]+:/i.test(spec)) return null;
+  return resolveJsBare(fromFile, spec, ctx);
 }
 
-function jsEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
+function jsEdges(root: string, files: string[], ctx: JsContext): Edge[] {
   const edges: Edge[] = [];
   const re =
     /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)["']([^"'\n]+)["']/gm;
   for (const file of files) {
     const text = stripComments(fs.readFileSync(file, "utf8"), "js");
     for (const match of text.matchAll(re)) {
-      const to = resolveJs(file, match[1], aliases, root);
+      const to = resolveJs(file, match[1], ctx);
       if (to) edges.push({ from: file, to });
     }
   }
@@ -214,23 +407,352 @@ function jsEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
 }
 
 // ---------- Python ----------
-function pythonRoots(root: string, files: string[] = []): string[] {
+type PyValue =
+  | { kind: "str"; value: string }
+  | { kind: "path"; value: string }
+  | { kind: "list"; items: PyValue[] }
+  | { kind: "unknown" };
+
+const PY_UNKNOWN: PyValue = { kind: "unknown" };
+
+function splitTopLevel(text: string, separator: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let current = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      current += ch;
+      if (ch === "\\") {
+        current += text[i + 1] ?? "";
+        i += 1;
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if ("([{".includes(ch)) depth += 1;
+    if (")]}".includes(ch)) depth -= 1;
+    if (ch === separator && depth === 0) {
+      parts.push(current);
+      current = "";
+    } else current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
+function unquotePython(literal: string): string | null {
+  const prefix = literal.match(/^[rRuUbB]{0,2}/)![0];
+  const body = literal.slice(prefix.length);
+  for (const q of ['"""', "'''", '"', "'"]) {
+    if (body.length < 2 * q.length || !body.startsWith(q) || !body.endsWith(q)) continue;
+    const inner = body.slice(q.length, body.length - q.length);
+    if (q.length === 1 && (inner.includes(q) || /\r|\n/.test(inner))) return null;
+    return inner.replace(/\\(.)/g, "$1");
+  }
+  return null;
+}
+
+function balancedSlice(text: string): boolean {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === "(") depth += 1;
+    if (ch === ")") depth -= 1;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+/**
+ * Evaluate the small subset of Python expressions that can name a module or a path
+ * without running the program: string literals, names assigned such values earlier in
+ * the same file, literal concatenation, f-strings whose fields are known, lists of
+ * those, os.path.join / dirname / abspath, pathlib Path with parent / parents, and "/".
+ * Anything else is "unknown". Runtime values are never guessed.
+ */
+function evalPython(expr: string, env: Map<string, PyValue>, file: string): PyValue {
+  let e = expr.trim();
+  for (;;) {
+    if (!(e.startsWith("(") && e.endsWith(")") && balancedSlice(e.slice(1, -1)))) break;
+    const inner = e.slice(1, -1);
+    if (splitTopLevel(inner, ",").length !== 1 && !inner.trim().startsWith("[")) break;
+    e = inner.trim();
+  }
+  if (!e) return PY_UNKNOWN;
+
+  if (e.startsWith("[") && e.endsWith("]")) {
+    const items = splitTopLevel(e.slice(1, -1), ",")
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map((item) => evalPython(item, env, file));
+    return { kind: "list", items };
+  }
+
+  const literal = unquotePython(e);
+  if (literal !== null) return { kind: "str", value: literal };
+
+  const fstring = e.match(/^f("""|'''|"|')([\s\S]*)\1$/i);
+  if (fstring) {
+    let ok = true;
+    const value = fstring[2].replace(/\{([^{}]+)\}/g, (_, inner: string) => {
+      const v = evalPython(inner.split(/[:!]/)[0], env, file);
+      if (v.kind === "str") return v.value;
+      ok = false;
+      return "";
+    });
+    return ok && !value.includes("{") ? { kind: "str", value } : PY_UNKNOWN;
+  }
+
+  const plus = splitTopLevel(e, "+");
+  if (plus.length > 1) {
+    const values = plus.map((part) => evalPython(part, env, file));
+    if (values.every((v) => v.kind === "str"))
+      return { kind: "str", value: values.map((v) => (v as { value: string }).value).join("") };
+    if (values.every((v) => v.kind === "list"))
+      return { kind: "list", items: values.flatMap((v) => (v as { items: PyValue[] }).items) };
+    return PY_UNKNOWN;
+  }
+
+  const slash = splitTopLevel(e, "/");
+  if (slash.length > 1) {
+    const values = slash.map((part) => evalPython(part, env, file));
+    if (values.some((v) => v.kind !== "path" && v.kind !== "str")) return PY_UNKNOWN;
+    const pieces = values.map((v) => (v as { value: string }).value);
+    let joined = path.resolve(path.dirname(file), pieces[0]);
+    for (const piece of pieces.slice(1)) joined = path.resolve(joined, piece);
+    return { kind: "path", value: joined };
+  }
+
+  if (/^[A-Za-z_]\w*$/.test(e)) {
+    if (e === "__file__") return { kind: "path", value: file };
+    return env.get(e) ?? PY_UNKNOWN;
+  }
+
+  const chain = e.match(/^(.*?\))((?:\.\w+(?:\(\))?(?:\[\d+\])?)+)$/);
+  if (chain) {
+    let value = evalPython(chain[1], env, file);
+    const steps = chain[2].match(/\.\w+(?:\(\))?(?:\[\d+\])?/g) ?? [];
+    for (const step of steps) {
+      if (value.kind !== "path") return PY_UNKNOWN;
+      const parents = step.match(/^\.parents\[(\d+)\]$/);
+      if (step === ".parent") value = { kind: "path", value: path.dirname(value.value) };
+      else if (parents) {
+        let p = value.value;
+        for (let n = 0; n <= Number(parents[1]); n += 1) p = path.dirname(p);
+        value = { kind: "path", value: p };
+      } else if (/^\.(?:resolve|absolute)\(\)$/.test(step)) continue;
+      else return PY_UNKNOWN;
+    }
+    return value;
+  }
+
+  const call = e.match(/^([\w.]+)\(([\s\S]*)\)$/);
+  if (!call || !balancedSlice(call[2])) return PY_UNKNOWN;
+  const callee = call[1];
+  const args = splitTopLevel(call[2], ",")
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const positional = args.filter((a) => !/^\w+\s*=[^=]/.test(a));
+
+  if (
+    /^(?:pathlib\.)?(?:Path|PurePath|PurePosixPath|PureWindowsPath|PosixPath|WindowsPath)$/.test(callee)
+  ) {
+    if (positional.length === 0) return PY_UNKNOWN;
+    const values = positional.map((a) => evalPython(a, env, file));
+    if (values.some((v) => v.kind !== "path" && v.kind !== "str")) return PY_UNKNOWN;
+    const pieces = values.map((v) => (v as { value: string }).value);
+    let joined = path.resolve(path.dirname(file), pieces[0]);
+    for (const piece of pieces.slice(1)) joined = path.resolve(joined, piece);
+    return { kind: "path", value: joined };
+  }
+  if (callee === "str" && positional.length === 1) {
+    const v = evalPython(positional[0], env, file);
+    return v.kind === "path" ? { kind: "str", value: v.value } : v;
+  }
+  if (
+    /^(?:os\.path|osp|posixpath|ntpath)\.(?:abspath|realpath|normpath)$/.test(callee) &&
+    positional.length === 1
+  ) {
+    const v = evalPython(positional[0], env, file);
+    if (v.kind !== "path" && v.kind !== "str") return PY_UNKNOWN;
+    return { kind: "path", value: path.resolve(path.dirname(file), v.value) };
+  }
+  if (/^(?:os\.path|osp|posixpath|ntpath)\.dirname$/.test(callee) && positional.length === 1) {
+    const v = evalPython(positional[0], env, file);
+    if (v.kind !== "path" && v.kind !== "str") return PY_UNKNOWN;
+    return { kind: "path", value: path.dirname(path.resolve(path.dirname(file), v.value)) };
+  }
+  if (/^(?:os\.path|osp|posixpath|ntpath)\.join$/.test(callee) && positional.length > 0) {
+    const values = positional.map((a) => evalPython(a, env, file));
+    if (values.some((v) => v.kind !== "path" && v.kind !== "str")) return PY_UNKNOWN;
+    const pieces = values.map((v) => (v as { value: string }).value);
+    let joined = path.resolve(path.dirname(file), pieces[0]);
+    for (const piece of pieces.slice(1)) joined = path.resolve(joined, piece);
+    return { kind: "path", value: joined };
+  }
+  return PY_UNKNOWN;
+}
+
+function balancedArgs(text: string, start: number): string | null {
+  let depth = 1;
+  let quote: string | null = null;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, i);
+    }
+  }
+  return null;
+}
+
+/** Statements of a Python file, with bracketed line continuations joined. */
+function pythonStatements(text: string): string[] {
+  const logical = text.replace(/\\\r?\n/g, " ");
+  const out: string[] = [];
+  let buffer = "";
+  let depth = 0;
+  for (const line of logical.split("\n")) {
+    buffer = buffer ? buffer + " " + line.trim() : line;
+    let quote: string | null = null;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (quote) {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if ("([{".includes(ch)) depth += 1;
+      else if (")]}".includes(ch)) depth -= 1;
+    }
+    if (depth <= 0) {
+      out.push(buffer);
+      buffer = "";
+      depth = 0;
+    }
+  }
+  if (buffer) out.push(buffer);
+  return out;
+}
+
+type PyAnalysis = {
+  /** Directories added to sys.path by expressions that could be evaluated. */
+  pathDirs: string[];
+  /** Module names imported dynamically whose name is known statically. */
+  dynamicModules: string[];
+};
+
+function analyzePython(file: string, text: string): PyAnalysis {
+  const env = new Map<string, PyValue>();
+  const pathDirs: string[] = [];
+  const dynamicModules: string[] = [];
+  const addDir = (value: PyValue) => {
+    if (value.kind === "list") {
+      for (const item of value.items) addDir(item);
+      return;
+    }
+    if (value.kind === "unknown") return;
+    const raw = value.value;
+    if (path.isAbsolute(raw)) {
+      pathDirs.push(raw);
+      return;
+    }
+    pathDirs.push(path.resolve(path.dirname(file), raw));
+    pathDirs.push(path.resolve(raw));
+  };
+
+  for (const statement of pythonStatements(text)) {
+    const line = statement.trim();
+    const assign = line.match(/^([A-Za-z_]\w*)\s*(?::\s*[\w.\[\], |]+)?\s*=\s*([^=].*)$/);
+    if (assign) env.set(assign[1], evalPython(assign[2], env, file));
+
+    for (const m of line.matchAll(/\bsys\.path\.(append|insert|extend)\s*\(/g)) {
+      const start = (m.index ?? 0) + m[0].length;
+      const argsText = balancedArgs(line, start);
+      if (argsText === null) continue;
+      const args = splitTopLevel(argsText, ",")
+        .map((a) => a.trim())
+        .filter(Boolean);
+      const target = m[1] === "insert" ? args[1] : args[0];
+      if (target) addDir(evalPython(target, env, file));
+    }
+    const plusEq = line.match(/\bsys\.path\s*\+=\s*(.+)$/);
+    if (plusEq) addDir(evalPython(plusEq[1], env, file));
+
+    for (const m of line.matchAll(/(?:\bimportlib\.import_module|\bimport_module|\b__import__)\s*\(/g)) {
+      const start = (m.index ?? 0) + m[0].length;
+      const argsText = balancedArgs(line, start);
+      if (argsText === null) continue;
+      const args = splitTopLevel(argsText, ",")
+        .map((a) => a.trim())
+        .filter(Boolean);
+      const named = args.find((a) => /^name\s*=[^=]/.test(a));
+      const first = named ? named.replace(/^name\s*=\s*/, "") : args[0];
+      if (!first || /^\w+\s*=[^=]/.test(first)) continue;
+      const value = evalPython(first, env, file);
+      if (value.kind !== "str") continue;
+      let name = value.value;
+      if (name.startsWith(".")) {
+        const pkgNamed = args.find((a) => /^package\s*=[^=]/.test(a));
+        const pkgArg = pkgNamed ? pkgNamed.replace(/^package\s*=\s*/, "") : args[1];
+        if (!pkgArg) continue;
+        const pkg = evalPython(pkgArg, env, file);
+        if (pkg.kind !== "str") continue;
+        const dots = name.match(/^\.+/)![0].length;
+        const base = pkg.value.split(".").filter(Boolean);
+        if (dots - 1 >= base.length && dots > 1) continue;
+        const kept = base.slice(0, Math.max(0, base.length - (dots - 1)));
+        name = [...kept, ...name.slice(dots).split(".").filter(Boolean)].join(".");
+      }
+      if (/^[\w.]+$/.test(name)) dynamicModules.push(name);
+    }
+  }
+  return { pathDirs, dynamicModules };
+}
+
+function pythonConfigRoots(root: string): string[] {
+  const out: string[] = [];
+  const add = (value: string) => {
+    for (const item of value.replace(/[\[\]"',]/g, " ").split(/\s+/)) {
+      if (item) out.push(path.resolve(root, item));
+    }
+  };
+  for (const name of ["pytest.ini", "tox.ini", "setup.cfg"]) {
+    const file = path.join(root, name);
+    if (!fs.existsSync(file)) continue;
+    const text = fs.readFileSync(file, "utf8");
+    for (const m of text.matchAll(/^[ \t]*pythonpath[ \t]*=[ \t]*(.*(?:\r?\n[ \t]+\S.*)*)/gm)) add(m[1]);
+  }
+  const pyproject = path.join(root, "pyproject.toml");
+  if (fs.existsSync(pyproject)) {
+    const text = fs.readFileSync(pyproject, "utf8");
+    for (const m of text.matchAll(/^[ \t]*pythonpath[ \t]*=[ \t]*(\[[^\]]*\]|"[^"]*"|'[^']*')/gm)) add(m[1]);
+  }
+  return out;
+}
+
+function pythonRoots(root: string, analyses: PyAnalysis[]): string[] {
   const roots = [root];
   if (fs.existsSync(path.join(root, "src"))) roots.push(path.join(root, "src"));
   const add = (dir: string) => {
     const resolved = path.resolve(dir);
     if (!roots.includes(resolved) && fs.existsSync(resolved)) roots.push(resolved);
   };
-  for (const file of files) {
-    const text = stripComments(fs.readFileSync(file, "utf8"), "python");
-    for (const match of text.matchAll(/sys\.path\.(?:append|insert)\(\s*(?:\d+\s*,\s*)?["']([^"']+)["']\s*\)/g)) {
-      add(path.resolve(root, match[1]));
-      add(path.resolve(path.dirname(file), match[1]));
-    }
-    for (const match of text.matchAll(/sys\.path\.(?:append|insert)\(\s*(?:\d+\s*,\s*)?os\.path\.join\(\s*os\.path\.dirname\(\s*(?:__file__|os\.path\.abspath\(\s*__file__\s*\))\s*\)\s*,\s*["']([^"']+)["']\s*\)\s*\)/g)) {
-      add(path.resolve(path.dirname(file), match[1]));
-    }
-  }
+  for (const dir of pythonConfigRoots(root)) add(dir);
+  for (const analysis of analyses) for (const dir of analysis.pathDirs) add(dir);
   return roots;
 }
 
@@ -267,10 +789,14 @@ function resolvePythonAlias(
 }
 
 function pythonEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
-  const roots = pythonRoots(root, files);
+  const texts = new Map(
+    files.map((file) => [file, stripComments(fs.readFileSync(file, "utf8"), "python")]),
+  );
+  const analyses = new Map(files.map((file) => [file, analyzePython(file, texts.get(file)!)]));
+  const roots = pythonRoots(root, [...analyses.values()]);
   const edges: Edge[] = [];
   for (const file of files) {
-    const text = stripComments(fs.readFileSync(file, "utf8"), "python");
+    const text = texts.get(file)!;
     const logical = text.replace(/\\\r?\n/g, " ");
     for (const rawLine of logical.split("\n")) {
       const line = rawLine.trim();
@@ -314,8 +840,8 @@ function pythonEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
         if (sub) edges.push({ from: file, to: sub });
       }
     }
-    for (const match of text.matchAll(/(?:importlib\.import_module|import_module|__import__)\(\s*["']([\w.]+)["']/g)) {
-      const parts = match[1].split(".").filter(Boolean);
+    for (const name of analyses.get(file)!.dynamicModules) {
+      const parts = name.split(".").filter(Boolean);
       const to =
         resolvePythonModule(roots, parts) ?? resolvePythonAlias(root, parts, aliases);
       if (to) edges.push({ from: file, to });
@@ -438,6 +964,75 @@ function expandRustUse(spec: string): string[] {
   return parts.flatMap((part) => expandRustUse(prefix + (part === "self" ? "" : part)));
 }
 
+
+/**
+ * Files that include!(concat!(env!("OUT_DIR"), "/...")) pull in. The generated file is
+ * looked up where cargo puts it (target/**\/build/<pkg>-<hash>/out/...) when the project
+ * has been built, and among checked-in sources with the same trailing path. When neither
+ * exists the include stays unresolved; nothing is invented.
+ */
+function rustOutDirIncludes(root: string, files: string[]): string[] {
+  const wanted: string[] = [];
+  const re = /\binclude!\s*\(\s*concat!\s*\(([\s\S]*?)\)\s*\)/g;
+  for (const file of files) {
+    const text = stripComments(fs.readFileSync(file, "utf8"), "rust");
+    for (const m of text.matchAll(re)) {
+      const parsed = parseRustConcat(m[1]);
+      if (parsed && parsed.outDir && parsed.rest.endsWith(".rs")) wanted.push(parsed.rest.replace(/^\/+/, ""));
+    }
+  }
+  if (wanted.length === 0) return [];
+  const found: string[] = [];
+  const target = path.join(root, "target");
+  const generated: string[] = [];
+  const walkOut = (dir: string, depth: number) => {
+    if (depth > 6) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.name === "out" && path.basename(path.dirname(dir)) === "build") {
+        for (const f of walkAll(full)) if (f.endsWith(".rs")) generated.push(path.resolve(f));
+      } else walkOut(full, depth + 1);
+    }
+  };
+  if (fs.existsSync(target)) walkOut(target, 0);
+  const norm = (p: string) => p.split(path.sep).join("/");
+  for (const rest of wanted) {
+    for (const f of generated) if (norm(f).endsWith("/" + rest) || norm(f).endsWith("/out/" + rest)) found.push(f);
+    for (const f of files) if (norm(path.relative(root, f)).endsWith(rest) && !found.includes(f)) found.push(f);
+  }
+  return [...new Set(found)];
+}
+
+function parseRustConcat(args: string): { outDir: boolean; rest: string; literalOnly: boolean } | null {
+  const pieces = splitTopLevel(args, ",").map((p) => p.trim()).filter(Boolean);
+  let outDir = false;
+  let literalOnly = true;
+  let rest = "";
+  for (const piece of pieces) {
+    const lit = piece.match(/^"([^"]*)"$/);
+    if (lit) {
+      rest += lit[1];
+      continue;
+    }
+    const env = piece.match(/^env!\s*\(\s*"(\w+)"\s*\)$/);
+    if (env && env[1] === "OUT_DIR") {
+      outDir = true;
+      literalOnly = false;
+      rest = "";
+      continue;
+    }
+    return null;
+  }
+  return { outDir, rest, literalOnly };
+}
+
 function rustEdges(root: string, files: string[]): Edge[] {
   const set = new Set(files.map((file) => path.resolve(file)));
   const crateRoots = rustCrateRoots(root, [...set]);
@@ -450,7 +1045,13 @@ function rustEdges(root: string, files: string[]): Edge[] {
     for (let i = 0; i < lines.length; i += 1) {
       const raw = lines[i].trim();
       const inline = raw.match(/^#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/);
-      const prev = i > 0 ? lines[i - 1].trim() : "";
+      let prev = "";
+      for (let k = i - 1; k >= 0; k -= 1) {
+        const candidate = lines[k].trim();
+        if (candidate === "" || (candidate.startsWith("#[") && !/^#\[path\s*=/.test(candidate))) continue;
+        prev = candidate;
+        break;
+      }
       const pathAttr = prev.match(/^#\[path\s*=\s*"([^"]+)"\]$/);
       const modDecl = raw.match(/^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/);
       let to: string | null = null;
@@ -470,6 +1071,21 @@ function rustEdges(root: string, files: string[]): Edge[] {
       for (const inc of raw.matchAll(/\binclude!\s*\(\s*"([^"]+)"\s*\)/g)) {
         const candidate = path.resolve(path.dirname(file), inc[1]);
         if (set.has(candidate) && candidate !== file) edges.push({ from: file, to: candidate });
+      }
+      for (const inc of raw.matchAll(/\binclude!\s*\(\s*concat!\s*\((.*?)\)\s*\)/g)) {
+        const parsed = parseRustConcat(inc[1]);
+        if (!parsed) continue;
+        if (parsed.literalOnly) {
+          const candidate = path.resolve(path.dirname(file), parsed.rest);
+          if (set.has(candidate) && candidate !== file) edges.push({ from: file, to: candidate });
+          continue;
+        }
+        if (!parsed.outDir) continue;
+        const rest = parsed.rest.replace(/^\/+/, "");
+        for (const candidate of set) {
+          const n = candidate.split(path.sep).join("/");
+          if (candidate !== file && n.endsWith("/" + rest)) edges.push({ from: file, to: candidate });
+        }
       }
     }
   }
@@ -585,11 +1201,14 @@ export function checkArchitecture(root: string): { code: number; output: string 
   const files = walkAll(root)
     .filter((file) => EXT[language].test(file))
     .map((file) => path.resolve(file));
+  if (language === "rust") {
+    for (const extra of rustOutDirIncludes(root, files)) if (!files.includes(extra)) files.push(extra);
+  }
   const set = new Set(files);
   const aliases = loadAliases(root, config);
   let edges: Edge[] =
     language === "js"
-      ? jsEdges(root, files, aliases)
+      ? jsEdges(root, files, loadJsContext(root, aliases))
       : language === "python"
         ? pythonEdges(root, files, aliases)
         : language === "java"

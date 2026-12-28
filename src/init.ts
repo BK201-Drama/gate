@@ -53,24 +53,57 @@ function scriptIsReal(command: string | undefined): boolean {
   return typeof command === "string" && command.trim().length > 0 && !/no test specified/i.test(command);
 }
 
+function readJsonFile(file: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function projectFiles(cwd: string, dir = cwd, depth = 0, out: string[] = []): string[] {
+  if (depth > 6) return out;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (["node_modules", ".git", ".gate", "target", "dist", "build", ".venv", "venv", "__pycache__"].includes(entry.name))
+        continue;
+      projectFiles(cwd, path.join(dir, entry.name), depth + 1, out);
+    } else if (entry.isFile()) {
+      out.push(path.relative(cwd, path.join(dir, entry.name)).split(path.sep).join("/"));
+    }
+  }
+  return out;
+}
+
 function detectAcceptance(cwd: string, language: Language): string | null {
   const pkgPath = path.join(cwd, "package.json");
-  if (fs.existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
-      const scripts = pkg.scripts ?? {};
-      for (const name of ["e2e", "test:e2e", "test"]) {
-        if (scriptIsReal(scripts[name])) return `npm run ${name}`;
-      }
-    } catch {
-      // unreadable package.json
+  const pkg = fs.existsSync(pkgPath) ? readJsonFile(pkgPath) : null;
+  if (pkg) {
+    const scripts = (pkg.scripts ?? {}) as Record<string, string>;
+    for (const name of ["e2e", "test:e2e", "test", "test:unit", "unit"]) {
+      if (scriptIsReal(scripts[name])) return name === "test" ? "npm test" : `npm run ${name}`;
     }
+    const other = Object.keys(scripts).find((name) => /^test:.+/.test(name) && scriptIsReal(scripts[name]));
+    if (other) return `npm run ${other}`;
   }
   if (language === "python") {
     const markers = ["pytest.ini", "conftest.py", "tests", "test"];
     if (markers.some((name) => fs.existsSync(path.join(cwd, name)))) return "python -m pytest";
-    const pyproject = path.join(cwd, "pyproject.toml");
-    if (fs.existsSync(pyproject) && /pytest/.test(fs.readFileSync(pyproject, "utf8"))) return "python -m pytest";
+    for (const name of ["pyproject.toml", "tox.ini", "setup.cfg"]) {
+      const file = path.join(cwd, name);
+      if (fs.existsSync(file) && /pytest/.test(fs.readFileSync(file, "utf8"))) return "python -m pytest";
+    }
+    const files = projectFiles(cwd);
+    if (files.some((file) => /(^|\/)(test_[^/]*|[^/]*_test)\.py$/.test(file))) return "python -m unittest discover";
   }
   if (language === "java") {
     if (fs.existsSync(path.join(cwd, "mvnw.cmd")) || fs.existsSync(path.join(cwd, "mvnw")))
@@ -82,6 +115,25 @@ function detectAcceptance(cwd: string, language: Language): string | null {
       return "gradle test";
   }
   if (language === "rust" && fs.existsSync(path.join(cwd, "Cargo.toml"))) return "cargo test";
+  if (language === "js") {
+    const files = projectFiles(cwd);
+    const base = (file: string) => file.split("/").pop() ?? file;
+    if (files.some((file) => /^vitest\.config\./.test(base(file)) || /^vitest\.workspace\./.test(base(file))))
+      return "npx --no-install vitest run";
+    if (files.some((file) => /^jest\.config\./.test(base(file)))) return "npx --no-install jest";
+    if (
+      files.some(
+        (file) =>
+          /\.(test|spec)\.(mjs|cjs|js|jsx|ts|tsx|mts|cts)$/.test(file) ||
+          (/^(tests?|__tests__)\//.test(file) && /\.(mjs|cjs|js|ts|mts|cts)$/.test(file)),
+      )
+    )
+      return "node --test";
+  }
+  for (const name of ["Makefile", "makefile", "GNUmakefile"]) {
+    const file = path.join(cwd, name);
+    if (fs.existsSync(file) && /^test\s*:/m.test(fs.readFileSync(file, "utf8"))) return "make test";
+  }
   return null;
 }
 

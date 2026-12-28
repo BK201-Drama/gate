@@ -324,3 +324,169 @@ test("init writes a detected acceptance command when the project has tests", () 
   assert.match(card, /cargo test/);
   assert.doesNotMatch(card, /请把 GATE.md 的 acceptance/);
 });
+
+test("python dynamic import through a variable, concatenation or f-string is checked", () => {
+  for (const source of [
+    "import importlib\nname = 'app.application.service'\nimportlib.import_module(name)\n",
+    "import importlib\nimportlib.import_module('app.' + 'application.service')\n",
+    "import importlib\npart = 'application'\nimportlib.import_module(f'app.{part}.service')\n",
+    "import importlib\nimportlib.import_module('.service', package='app.application')\n",
+  ]) {
+    const dir = project();
+    write(dir, "arch.json", JSON.stringify({
+      language: "python",
+      layers: { domain: "app/domain/**", application: "app/application/**" },
+      forbid: [{ from: "domain", to: ["application"] }],
+      noCircular: true,
+    }));
+    write(dir, "app/application/service.py", "VALUE = 1\n");
+    write(dir, "app/domain/order.py", source);
+    const result = arch(dir);
+    assert.equal(result.status, 1, source + result.stderr + result.stdout);
+    assert.match(result.stderr, /domain-must-not-depend-on-application/);
+  }
+});
+
+test("python dynamic import with a runtime-only name adds no dependency", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "python",
+    layers: { domain: "app/domain/**", application: "app/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+  }));
+  write(dir, "app/application/service.py", "VALUE = 1\n");
+  write(dir, "app/domain/order.py", "import importlib, os\nimportlib.import_module(os.environ['MOD'])\n");
+  const result = arch(dir);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+});
+
+test("python sys.path built with pathlib or a variable adds a module root", () => {
+  for (const source of [
+    "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'libs'))\nfrom application.service import VALUE\n",
+    "import sys, os\nROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\nsys.path.append(os.path.join(ROOT, 'libs'))\nfrom application.service import VALUE\n",
+    "import sys\nsys.path.extend(['libs'])\nfrom application.service import VALUE\n",
+  ]) {
+    const dir = project();
+    write(dir, "arch.json", JSON.stringify({
+      language: "python",
+      layers: { domain: "app/domain/**", application: "libs/application/**" },
+      forbid: [{ from: "domain", to: ["application"] }],
+      noCircular: true,
+    }));
+    write(dir, "libs/application/service.py", "VALUE = 1\n");
+    write(dir, "app/domain/order.py", source);
+    const result = arch(dir);
+    assert.equal(result.status, 1, source + result.stderr + result.stdout);
+    assert.match(result.stderr, /domain-must-not-depend-on-application/);
+  }
+});
+
+test("python pytest pythonpath is a module root", () => {
+  const dir = project();
+  write(dir, "pyproject.toml", "[tool.pytest.ini_options]\npythonpath = ['libs']\n");
+  write(dir, "arch.json", JSON.stringify({
+    language: "python",
+    layers: { domain: "app/domain/**", application: "libs/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+  }));
+  write(dir, "libs/application/service.py", "VALUE = 1\n");
+  write(dir, "app/domain/order.py", "from application.service import VALUE\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+});
+
+test("js bare specifiers resolve through baseUrl, workspace packages and imports", () => {
+  const cases = [
+    {
+      order: "import { n } from 'application/service';\n",
+      extra: { "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: "src" } }) },
+      target: "src/application/service.ts",
+    },
+    {
+      order: "import { n } from '@acme/application';\n",
+      extra: {
+        "packages/application/package.json": JSON.stringify({ name: "@acme/application", main: "src/index.ts" }),
+        "packages/application/src/index.ts": "export const n = 1;\n",
+      },
+      target: "packages/application/src/index.ts",
+    },
+    {
+      order: "import { n } from '#app/service';\n",
+      extra: { "package.json": JSON.stringify({ name: "x", imports: { "#app/*": "./src/application/*" } }) },
+      target: "src/application/service.ts",
+    },
+  ];
+  for (const item of cases) {
+    const dir = project();
+    write(dir, "arch.json", JSON.stringify({
+      language: "js",
+      layers: { domain: "src/domain/**", application: ["src/application/**", "packages/**"] },
+      forbid: [{ from: "domain", to: ["application"] }],
+      noCircular: true,
+    }));
+    write(dir, "src/application/service.ts", "export const n = 1;\n");
+    write(dir, "src/domain/order.ts", item.order);
+    for (const [file, text] of Object.entries(item.extra)) write(dir, file, text);
+    const result = arch(dir);
+    assert.equal(result.status, 1, item.order + result.stderr + result.stdout);
+    assert.match(result.stderr, /domain-must-not-depend-on-application/);
+    assert.match(result.stderr, new RegExp(item.target.replace(/[.]/g, "\\.")));
+  }
+});
+
+test("js external bare package names are not treated as project files", () => {
+  const dir = project();
+  write(dir, "package.json", JSON.stringify({ name: "x", dependencies: { react: "1" } }));
+  write(dir, "arch.json", JSON.stringify({ language: "js", layers: {}, forbid: [], noCircular: true }));
+  write(dir, "src/domain/order.ts", "import React from 'react';\nimport fs from 'node:fs';\n");
+  const result = arch(dir);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+});
+
+test("rust OUT_DIR include resolves to the generated file when it exists", () => {
+  const dir = project();
+  write(dir, "Cargo.toml", "[package]\nname = \"d\"\n");
+  write(dir, "arch.json", JSON.stringify({
+    language: "rust",
+    layers: { domain: "src/domain.rs", application: "target/**/application.rs" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: false,
+  }));
+  write(dir, "src/lib.rs", "mod domain;\n");
+  write(dir, "src/domain.rs", "include!(concat!(env!(\"OUT_DIR\"), \"/application.rs\"));\n");
+  write(dir, "target/debug/build/d-abc/out/application.rs", "pub fn a() {}\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+
+  const missing = project();
+  write(missing, "Cargo.toml", "[package]\nname = \"d\"\n");
+  write(missing, "arch.json", JSON.stringify({ language: "rust", layers: {}, forbid: [], noCircular: true }));
+  write(missing, "src/lib.rs", "mod domain;\n");
+  write(missing, "src/domain.rs", "include!(concat!(env!(\"OUT_DIR\"), \"/application.rs\"));\n");
+  const missingResult = arch(missing);
+  assert.equal(missingResult.status, 0, missingResult.stderr + missingResult.stdout);
+  assert.match(missingResult.stdout, /rust, 2 files/);
+});
+
+test("init finds acceptance from test files and keeps the failing placeholder otherwise", () => {
+  const withTests = project();
+  write(withTests, "src/math.test.ts", "\n");
+  assert.equal(init(withTests).status, 0);
+  assert.match(fs.readFileSync(path.join(withTests, "GATE.md"), "utf8"), /node --test/);
+
+  const unit = project();
+  write(unit, "pyproject.toml", "[project]\nname = \"x\"\n");
+  write(unit, "pkg/test_calc.py", "\n");
+  assert.equal(init(unit).status, 0);
+  assert.match(fs.readFileSync(path.join(unit, "GATE.md"), "utf8"), /python -m unittest discover/);
+
+  const none = project();
+  assert.equal(init(none).status, 0);
+  const card = fs.readFileSync(path.join(none, "GATE.md"), "utf8");
+  assert.match(card, /请把 GATE.md 的 acceptance/);
+  assert.match(card, /process\.exit\(1\)/);
+});

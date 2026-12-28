@@ -62,10 +62,10 @@ Python、Java、Rust 项目也可以初始化，不会为此创建 `package.json
 
 当前能看到的引用：
 
-- JS/TS：相对路径的 `import`、`export ... from`、`import()`、`require()`，以及上面的别名。不解析裸包名。
-- Python：`import`、`from ... import`，包括相对导入；也可用 aliases。从项目根和 `src` 解析。字面量的 `importlib.import_module("...")`、`__import__("...")`，以及字面量的 `sys.path.append` / `insert` 会纳入。变量形式的动态导入和运行时计算出来的路径仍看不到。
+- JS/TS：相对路径的 `import`、`export ... from`、`import()`、`require()`，以及上面的别名。裸包名会继续尝试：最近的 `package.json` 里的 `imports`（`#...`）、仓库内 `package.json` 的包名（含 workspace 包及其 `exports` 子路径），以及 `tsconfig.json` / `jsconfig.json` 明确写出的 `baseUrl`。指向仓库外的第三方包（如 `react`）不会产生依赖。包入口如果只指向 `dist` 等被跳过的构建产物，这条依赖看不到。
+- Python：`import`、`from ... import`，包括相对导入；也可用 aliases。从项目根和 `src` 解析。`importlib.import_module`、`__import__` 的模块名如果能在不运行代码的情况下确定，就会纳入：字面量、同一文件里先前赋值为这类表达式的变量、字面量拼接、字段已知的 f-string，以及带已知 `package` 的相对名。`sys.path.append` / `insert` / `extend` / `+=` 同理，支持字面量、变量、`os.path.join` / `dirname` / `abspath`、`pathlib.Path(__file__)` 的 `parent` / `parents[n]` 和 `/`。`pytest.ini`、`tox.ini`、`setup.cfg`、`pyproject.toml` 里的 `pythonpath` 也算模块根。来自环境变量、函数返回值、循环变量等运行时才知道的名字和路径仍然看不到，检查器不会猜测它们。
 - Java：`import` / `import static`，以及同目录下未写 import 的类型名引用。
-- Rust：`mod name;`、`#[path = "..."] mod ...;`、字面量 `include!("...")`，以及 `use crate::`、`self::`、`super::` 和能解析到本 crate 模块的路径。过程宏或 `OUT_DIR` 生成的模块仍看不到。
+- Rust：`mod name;`、`#[path = "..."] mod ...;`（中间隔着其他属性也可以）、字面量 `include!("...")`、字面量拼接的 `include!(concat!(...))`，以及 `use crate::`、`self::`、`super::` 和能解析到本 crate 模块的路径。`include!(concat!(env!("OUT_DIR"), "/x.rs"))` 会在项目已构建时查找 `target/**/build/*/out/` 下的生成文件，或查找仓库里签入的同名路径文件；没构建且没有签入时看不到。过程宏在编译期展开出来的模块不在源码里，仍然看不到。
 
 ## 开发时
 
@@ -98,4 +98,4 @@ node .gate/invoke.mjs ship
 
 依次跑完整 gate 和本地密钥扫描，通过后只推送当前功能分支。不要直接推送 main。远程是 GitHub 且本机有 `gh` 时，ship 会打开或复用该分支的 PR。`gh` 不可用时，推送仍然成功，并提示手动开 PR。PR 打开时由 Codex 做一次审查。ship 不再做本地 AI 审查。`gate ship --dry-run` 只检查不推送，也不开 PR。
 
-`gate init` 会尽量登记已有的验收命令：`npm run e2e` / `test`、`python -m pytest`、Maven/Gradle 的 `test`、`cargo test`。找不到时仍留下需要替换的失败占位，避免在没有验收命令时假装通过。
+`gate init` 会尽量登记已有的验收命令：`package.json` 里的 `e2e` / `test:e2e` / `test` / `test:unit` / `unit` / 其他 `test:*` 脚本，vitest 或 jest 配置，JS/TS 的 `*.test.*` / `*.spec.*` 或 `test/`、`tests/` 下的文件（`node --test`），`python -m pytest`，只有 `test_*.py` / `*_test.py` 时的 `python -m unittest discover`，Maven/Gradle 的 `test`，`cargo test`，以及带 `test:` 目标的 Makefile（`make test`）。找不到时仍留下需要替换的失败占位，避免在没有验收命令时假装通过。
