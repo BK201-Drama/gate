@@ -116,32 +116,115 @@ function existing(candidates: string[]): string | null {
 // ---------- aliases (arch.json + tsconfig/jsconfig) ----------
 type AliasMap = { prefix: string; target: string }[];
 
-function loadTsconfigAliases(root: string): AliasMap {
-  const out: AliasMap = [];
+type TsConfigInfo = {
+  paths?: Record<string, string[]>;
+  /** Directory of the config file that declared paths. */
+  pathsDir?: string;
+  baseUrl?: string;
+  /** Directory of the config file that declared baseUrl. */
+  baseUrlDir?: string;
+  outDir?: string;
+  outDirDir?: string;
+  rootDir?: string;
+  rootDirDir?: string;
+};
+
+/** Resolve an "extends" entry: relative paths, and local files named without ./. Never node_modules. */
+function resolveTsExtends(fromFile: string, spec: string): string | null {
+  if (typeof spec !== "string" || !spec) return null;
+  const dir = path.dirname(fromFile);
+  const bases: string[] = [];
+  if (spec.startsWith(".") || path.isAbsolute(spec)) bases.push(path.resolve(dir, spec));
+  else if (!spec.startsWith("#")) {
+    // A bare name is a package in node_modules, but a local file with that name is accepted.
+    bases.push(path.resolve(dir, spec));
+  }
+  const candidates: string[] = [];
+  for (const base of bases) {
+    candidates.push(base);
+    if (!base.endsWith(".json")) candidates.push(base + ".json");
+  }
+  for (const candidate of candidates) {
+    if (candidate.split(path.sep).includes("node_modules")) continue;
+    try {
+      if (fs.statSync(candidate).isFile()) return path.resolve(candidate);
+    } catch {
+      // missing
+    }
+  }
+  return null;
+}
+
+/**
+ * Effective compilerOptions of a tsconfig/jsconfig, following "extends" (a string or an array).
+ * Later entries and the extending file override earlier ones. Cycles stop at the repeated file.
+ * Relative baseUrl/outDir/rootDir stay tied to the config file that declared them.
+ */
+function loadTsConfig(file: string, stack: string[] = []): TsConfigInfo {
+  const resolved = path.resolve(file);
+  if (stack.includes(resolved) || stack.length > 32) return {};
+  const parsed = readJsonLoose(resolved) as {
+    extends?: unknown;
+    compilerOptions?: Record<string, unknown>;
+  } | null;
+  if (!parsed) return {};
+  let info: TsConfigInfo = {};
+  const parents = Array.isArray(parsed.extends)
+    ? parsed.extends
+    : typeof parsed.extends === "string"
+      ? [parsed.extends]
+      : [];
+  for (const parent of parents) {
+    if (typeof parent !== "string") continue;
+    const parentFile = resolveTsExtends(resolved, parent);
+    if (!parentFile) continue;
+    info = { ...info, ...loadTsConfig(parentFile, [...stack, resolved]) };
+  }
+  const options = parsed.compilerOptions ?? {};
+  const dir = path.dirname(resolved);
+  if (options.paths && typeof options.paths === "object" && !Array.isArray(options.paths)) {
+    info.paths = options.paths as Record<string, string[]>;
+    info.pathsDir = dir;
+  }
+  if (typeof options.baseUrl === "string") {
+    info.baseUrl = options.baseUrl;
+    info.baseUrlDir = dir;
+  }
+  if (typeof options.outDir === "string") {
+    info.outDir = options.outDir;
+    info.outDirDir = dir;
+  }
+  if (typeof options.rootDir === "string") {
+    info.rootDir = options.rootDir;
+    info.rootDirDir = dir;
+  }
+  return info;
+}
+
+function rootTsConfigs(root: string): TsConfigInfo[] {
+  const out: TsConfigInfo[] = [];
   for (const name of ["tsconfig.json", "jsconfig.json"]) {
     const file = path.join(root, name);
-    if (!fs.existsSync(file)) continue;
-    let raw: string;
-    try {
-      raw = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
-      // strip // and /* */ comments commonly found in tsconfig
-      raw = raw.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-      const parsed = JSON.parse(raw) as {
-        compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> };
-      };
-      const baseUrl = parsed.compilerOptions?.baseUrl ?? ".";
-      const paths = parsed.compilerOptions?.paths ?? {};
-      for (const [key, targets] of Object.entries(paths)) {
-        const prefix = key.replace(/\/?\*$/, "");
-        const target = (targets[0] ?? "").replace(/\/?\*$/, "");
-        if (!prefix || !target) continue;
-        out.push({
-          prefix,
-          target: path.resolve(root, baseUrl, target),
-        });
-      }
-    } catch {
-      // ignore unreadable tsconfig
+    if (fs.existsSync(file)) out.push(loadTsConfig(file));
+  }
+  return out;
+}
+
+function loadTsconfigAliases(root: string): AliasMap {
+  const out: AliasMap = [];
+  for (const info of rootTsConfigs(root)) {
+    const paths = info.paths ?? {};
+    // Without baseUrl, paths are relative to the config file that declared them.
+    const base =
+      info.baseUrl !== undefined && info.baseUrlDir
+        ? path.resolve(info.baseUrlDir, info.baseUrl)
+        : (info.pathsDir ?? path.resolve(root));
+    for (const [key, targets] of Object.entries(paths)) {
+      if (!Array.isArray(targets)) continue;
+      const prefix = key.replace(/\/?\*$/, "");
+      const target = (typeof targets[0] === "string" ? targets[0] : "").replace(/\/?\*$/, "");
+      if (!prefix || !target) continue;
+      out.push({ prefix, target: path.resolve(base, target) });
     }
   }
   return out;
@@ -180,6 +263,128 @@ function resolveAlias(
 // ---------- JS / TS ----------
 const JS_EXT = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
 
+const JS_OUTPUT_DIRS = new Set(["dist", "build", "out"]);
+
+function isFile(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function insideRoot(root: string, file: string): boolean {
+  const r = path.relative(path.resolve(root), path.resolve(file));
+  return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
+}
+
+function inNodeModules(file: string): boolean {
+  return path.resolve(file).split(path.sep).includes("node_modules");
+}
+
+/** Index of the last dist/build/out directory segment above the file name, or -1. */
+function outputSegment(file: string): number {
+  const parts = path.resolve(file).split(path.sep);
+  for (let i = parts.length - 2; i >= 0; i -= 1) {
+    if (JS_OUTPUT_DIRS.has(parts[i])) return i;
+  }
+  return -1;
+}
+
+/** A checked-in build output of this project (under dist/build/out, not node_modules). */
+function isProjectOutputFile(root: string, file: string): boolean {
+  return (
+    insideRoot(root, file) &&
+    !inNodeModules(file) &&
+    outputSegment(file) >= 0 &&
+    EXT.js.test(file) &&
+    isFile(file)
+  );
+}
+
+type OutputLayout = { outDir: string; rootDir: string | null };
+
+function jsOutputLayouts(root: string): OutputLayout[] {
+  const layouts: OutputLayout[] = [];
+  const configs: string[] = [];
+  for (const file of walkAll(root)) {
+    const name = path.basename(file);
+    if (name === "tsconfig.json" || name === "jsconfig.json") configs.push(file);
+  }
+  for (const file of configs) {
+    const info = loadTsConfig(file);
+    if (info.outDir === undefined || !info.outDirDir) continue;
+    const outDir = path.resolve(info.outDirDir, info.outDir);
+    const rootDir =
+      info.rootDir !== undefined && info.rootDirDir ? path.resolve(info.rootDirDir, info.rootDir) : null;
+    layouts.push({ outDir, rootDir });
+  }
+  return layouts;
+}
+
+let outputLayoutsCache = new WeakMap<object, OutputLayout[]>();
+const rootKeys = new Map<string, object>();
+function layoutsFor(root: string): OutputLayout[] {
+  const key = path.resolve(root);
+  let token = rootKeys.get(key);
+  if (!token) {
+    token = {};
+    rootKeys.set(key, token);
+  }
+  let layouts = outputLayoutsCache.get(token);
+  if (!layouts) {
+    layouts = jsOutputLayouts(root);
+    outputLayoutsCache.set(token, layouts);
+  }
+  return layouts;
+}
+
+function sourceVariants(base: string): string[] {
+  const noExt = base.replace(/\.(?:d\.ts|js|mjs|cjs|jsx|ts|tsx|mts|cts)$/, "");
+  return [
+    ...JS_EXT.map((ext) => noExt + ext),
+    ...JS_EXT.map((ext) => path.join(noExt, "index" + ext)),
+  ];
+}
+
+/**
+ * Map a path inside dist/build/out back to its source file when that source exists:
+ * by tsconfig outDir/rootDir, then <pkg>/src/<rest>, <pkg>/<rest>, and <pkg>/<rest> when rest starts with src/.
+ */
+function mapOutputToSource(root: string, file: string): string | null {
+  if (!insideRoot(root, file) || inNodeModules(file)) return null;
+  const resolved = path.resolve(file);
+  const candidates: string[] = [];
+  for (const layout of layoutsFor(root)) {
+    const relOut = path.relative(layout.outDir, resolved);
+    if (relOut.startsWith("..") || path.isAbsolute(relOut)) continue;
+    if (layout.rootDir) candidates.push(...sourceVariants(path.join(layout.rootDir, relOut)));
+    else {
+      const parent = path.dirname(layout.outDir);
+      candidates.push(...sourceVariants(path.join(parent, "src", relOut)));
+      candidates.push(...sourceVariants(path.join(parent, relOut)));
+    }
+  }
+  const idx = outputSegment(resolved);
+  if (idx >= 0) {
+    const parts = resolved.split(path.sep);
+    const pkg = parts.slice(0, idx).join(path.sep) || path.sep;
+    const rest = parts.slice(idx + 1);
+    candidates.push(...sourceVariants(path.join(pkg, "src", ...rest)));
+    candidates.push(...sourceVariants(path.join(pkg, ...rest)));
+  }
+  for (const candidate of candidates) {
+    if (!isFile(candidate) || !EXT.js.test(candidate)) continue;
+    if (inNodeModules(candidate) || !insideRoot(root, candidate)) continue;
+    if (outputSegment(candidate) >= 0) continue;
+    if (path.resolve(candidate) === resolved) continue;
+    return path.resolve(candidate);
+  }
+  return null;
+}
+
+let jsRootForResolve: string | null = null;
+
 function resolveJsFile(base: string): string | null {
   const swapped = base.replace(/\.(js|mjs|cjs|jsx)$/, "");
   const candidates = [
@@ -188,8 +393,25 @@ function resolveJsFile(base: string): string | null {
     ...JS_EXT.map((ext) => swapped + ext),
     ...JS_EXT.map((ext) => path.join(base, "index" + ext)),
   ];
+  const root = jsRootForResolve;
   const found = existing(candidates);
-  return found && EXT.js.test(found) ? found : null;
+  if (found && EXT.js.test(found)) {
+    if (inNodeModules(found)) return null;
+    if (root && outputSegment(found) >= 0) {
+      const source = mapOutputToSource(root, found);
+      if (source) return source;
+    }
+    return found;
+  }
+  // The built file is missing (project not built): still try the source it was built from.
+  if (root) {
+    for (const candidate of candidates) {
+      if (outputSegment(candidate) < 0) continue;
+      const source = mapOutputToSource(root, candidate);
+      if (source) return source;
+    }
+  }
+  return null;
 }
 
 type JsPackage = {
@@ -269,15 +491,10 @@ function nearestPackageDir(fromFile: string, root: string): string | null {
 
 function loadJsContext(root: string, aliases: AliasMap): JsContext {
   const baseUrls: string[] = [];
-  for (const name of ["tsconfig.json", "jsconfig.json"]) {
-    const file = path.join(root, name);
-    if (!fs.existsSync(file)) continue;
-    const parsed = readJsonLoose(file) as { compilerOptions?: { baseUrl?: string } } | null;
-    const baseUrl = parsed?.compilerOptions?.baseUrl;
-    if (typeof baseUrl === "string") {
-      const resolved = path.resolve(root, baseUrl);
-      if (!baseUrls.includes(resolved)) baseUrls.push(resolved);
-    }
+  for (const info of rootTsConfigs(root)) {
+    if (info.baseUrl === undefined || !info.baseUrlDir) continue;
+    const resolved = path.resolve(info.baseUrlDir, info.baseUrl);
+    if (!baseUrls.includes(resolved)) baseUrls.push(resolved);
   }
 
   const packages = new Map<string, JsPackage>();
@@ -485,6 +702,19 @@ function evalPython(expr: string, env: Map<string, PyValue>, file: string): PyVa
   }
   if (!e) return PY_UNKNOWN;
 
+  // Tuple literal: ("a", "b") or ("a",). Grouping parentheses were removed above.
+  if (e.startsWith("(") && e.endsWith(")") && balancedSlice(e.slice(1, -1))) {
+    const inner = e.slice(1, -1);
+    const parts = splitTopLevel(inner, ",");
+    if (parts.length > 1 || inner.trim().endsWith(",")) {
+      const items = parts
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((item) => evalPython(item, env, file));
+      return { kind: "list", items };
+    }
+  }
+
   if (e.startsWith("[") && e.endsWith("]")) {
     const items = splitTopLevel(e.slice(1, -1), ",")
       .map((item) => item.trim())
@@ -532,6 +762,9 @@ function evalPython(expr: string, env: Map<string, PyValue>, file: string): PyVa
     if (e === "__file__") return { kind: "path", value: file };
     return env.get(e) ?? PY_UNKNOWN;
   }
+
+  // module.CONSTANT, where the constant was imported from another project file.
+  if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(e) && env.has(e)) return env.get(e)!;
 
   const chain = e.match(/^(.*?\))((?:\.\w+(?:\(\))?(?:\[\d+\])?)+)$/);
   if (chain) {
@@ -655,8 +888,23 @@ type PyAnalysis = {
   dynamicModules: string[];
 };
 
-function analyzePython(file: string, text: string): PyAnalysis {
-  const env = new Map<string, PyValue>();
+function pythonIndent(statement: string): number {
+  const lead = statement.match(/^[ \t]*/)![0];
+  return lead.replace(/\t/g, "    ").length;
+}
+
+function pythonStringItems(value: PyValue): string[] {
+  if (value.kind === "str") return [value.value];
+  if (value.kind !== "list") return [];
+  return value.items.flatMap((item) => (item.kind === "str" ? [item.value] : []));
+}
+
+/**
+ * seeds: names bound by imports to string constants defined in other project files,
+ * including "module.NAME" for constants reached through an imported module.
+ */
+function analyzePython(file: string, text: string, seeds?: Map<string, PyValue>): PyAnalysis {
+  const env = new Map<string, PyValue>(seeds ?? []);
   const pathDirs: string[] = [];
   const dynamicModules: string[] = [];
   const addDir = (value: PyValue) => {
@@ -674,10 +922,86 @@ function analyzePython(file: string, text: string): PyAnalysis {
     pathDirs.push(path.resolve(raw));
   };
 
-  for (const statement of pythonStatements(text)) {
+  const recordDynamic = (line: string, local: Map<string, PyValue>) => {
+    for (const m of line.matchAll(/(?:\bimportlib\.import_module|\bimport_module|\b__import__)\s*\(/g)) {
+      const start = (m.index ?? 0) + m[0].length;
+      const argsText = balancedArgs(line, start);
+      if (argsText === null) continue;
+      const args = splitTopLevel(argsText, ",")
+        .map((a) => a.trim())
+        .filter(Boolean);
+      const named = args.find((a) => /^name\s*=[^=]/.test(a));
+      const first = named ? named.replace(/^name\s*=\s*/, "") : args[0];
+      if (!first || /^\w+\s*=[^=]/.test(first)) continue;
+      const value = evalPython(first, local, file);
+      if (value.kind !== "str") continue;
+      let name = value.value;
+      if (name.startsWith(".")) {
+        const pkgNamed = args.find((a) => /^package\s*=[^=]/.test(a));
+        const pkgArg = pkgNamed ? pkgNamed.replace(/^package\s*=\s*/, "") : args[1];
+        if (!pkgArg) continue;
+        const pkg = evalPython(pkgArg, local, file);
+        if (pkg.kind !== "str") continue;
+        const dots = name.match(/^\.+/)![0].length;
+        const base = pkg.value.split(".").filter(Boolean);
+        if (dots - 1 >= base.length && dots > 1) continue;
+        const kept = base.slice(0, Math.max(0, base.length - (dots - 1)));
+        name = [...kept, ...name.slice(dots).split(".").filter(Boolean)].join(".");
+      }
+      if (/^[\w.]+$/.test(name)) dynamicModules.push(name);
+    }
+  };
+
+  // Active for-loops whose iterable is a literal list/tuple of strings (or a name bound to one).
+  type LoopScope = {
+    indent: number;
+    name: string;
+    values: string[];
+    previous: PyValue | undefined;
+  };
+  const loops: LoopScope[] = [];
+
+  const withLoopValues = (line: string) => {
+    if (loops.length === 0) {
+      recordDynamic(line, env);
+      return;
+    }
+    let combos: Map<string, string>[] = [new Map()];
+    for (const loop of loops) {
+      const next: Map<string, string>[] = [];
+      for (const combo of combos) {
+        for (const value of loop.values) {
+          const copy = new Map(combo);
+          copy.set(loop.name, value);
+          next.push(copy);
+        }
+      }
+      combos = next;
+    }
+    for (const combo of combos) {
+      const local = new Map(env);
+      for (const [name, value] of combo) local.set(name, { kind: "str", value });
+      recordDynamic(line, local);
+    }
+  };
+
+  const closeLoops = (indent: number) => {
+    while (loops.length > 0 && indent <= loops[loops.length - 1].indent) {
+      const done = loops.pop()!;
+      // After the loop, Python leaves the variable at its last value.
+      if (done.values.length > 0) env.set(done.name, { kind: "str", value: done.values[done.values.length - 1] });
+      else if (done.previous) env.set(done.name, done.previous);
+      else env.delete(done.name);
+    }
+  };
+
+  const handleStatement = (statement: string, indent: number) => {
     const line = statement.trim();
+    if (!line) return;
     const assign = line.match(/^([A-Za-z_]\w*)\s*(?::\s*[\w.\[\], |]+)?\s*=\s*([^=].*)$/);
-    if (assign) env.set(assign[1], evalPython(assign[2], env, file));
+    if (assign && !loops.some((loop) => loop.name === assign[1])) {
+      env.set(assign[1], evalPython(assign[2], env, file));
+    }
 
     for (const m of line.matchAll(/\bsys\.path\.(append|insert|extend)\s*\(/g)) {
       const start = (m.index ?? 0) + m[0].length;
@@ -692,33 +1016,25 @@ function analyzePython(file: string, text: string): PyAnalysis {
     const plusEq = line.match(/\bsys\.path\s*\+=\s*(.+)$/);
     if (plusEq) addDir(evalPython(plusEq[1], env, file));
 
-    for (const m of line.matchAll(/(?:\bimportlib\.import_module|\bimport_module|\b__import__)\s*\(/g)) {
-      const start = (m.index ?? 0) + m[0].length;
-      const argsText = balancedArgs(line, start);
-      if (argsText === null) continue;
-      const args = splitTopLevel(argsText, ",")
-        .map((a) => a.trim())
-        .filter(Boolean);
-      const named = args.find((a) => /^name\s*=[^=]/.test(a));
-      const first = named ? named.replace(/^name\s*=\s*/, "") : args[0];
-      if (!first || /^\w+\s*=[^=]/.test(first)) continue;
-      const value = evalPython(first, env, file);
-      if (value.kind !== "str") continue;
-      let name = value.value;
-      if (name.startsWith(".")) {
-        const pkgNamed = args.find((a) => /^package\s*=[^=]/.test(a));
-        const pkgArg = pkgNamed ? pkgNamed.replace(/^package\s*=\s*/, "") : args[1];
-        if (!pkgArg) continue;
-        const pkg = evalPython(pkgArg, env, file);
-        if (pkg.kind !== "str") continue;
-        const dots = name.match(/^\.+/)![0].length;
-        const base = pkg.value.split(".").filter(Boolean);
-        if (dots - 1 >= base.length && dots > 1) continue;
-        const kept = base.slice(0, Math.max(0, base.length - (dots - 1)));
-        name = [...kept, ...name.slice(dots).split(".").filter(Boolean)].join(".");
+    withLoopValues(line);
+
+    const forMatch = line.match(/^for\s+([A-Za-z_]\w*)\s+in\s+([\s\S]+?):\s*([\s\S]*)$/);
+    if (forMatch) {
+      const values = pythonStringItems(evalPython(forMatch[2], env, file));
+      if (values.length > 0) {
+        loops.push({ indent, name: forMatch[1], values, previous: env.get(forMatch[1]) });
+        const body = forMatch[3].trim();
+        if (body) {
+          for (const part of splitTopLevel(body, ";")) withLoopValues(part.trim());
+        }
       }
-      if (/^[\w.]+$/.test(name)) dynamicModules.push(name);
     }
+  };
+
+  for (const statement of pythonStatements(text)) {
+    const indent = pythonIndent(statement);
+    closeLoops(indent);
+    handleStatement(statement, indent);
   }
   return { pathDirs, dynamicModules };
 }
@@ -788,12 +1104,111 @@ function resolvePythonAlias(
   );
 }
 
+/** Top-level names assigned a statically known string in a Python file. */
+function pythonStringConstants(target: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const text = stripComments(fs.readFileSync(target, "utf8"), "python");
+  const env = new Map<string, PyValue>();
+  for (const statement of pythonStatements(text)) {
+    if (pythonIndent(statement) !== 0) continue;
+    const line = statement.trim();
+    const assign = line.match(/^([A-Za-z_]\w*)\s*(?::\s*[\w.\[\], |]+)?\s*=\s*([^=].*)$/);
+    if (!assign) continue;
+    const value = evalPython(assign[2], env, target);
+    env.set(assign[1], value);
+    if (value.kind === "str") out.set(assign[1], value.value);
+    else out.delete(assign[1]);
+  }
+  return out;
+}
+
+/**
+ * Names this file imports from other project files that are string constants there.
+ * "from pkg.consts import NAME [as N]" binds N; "import pkg.consts [as c]" binds "pkg.consts.NAME" / "c.NAME";
+ * "from pkg import consts" binds "consts.NAME" when consts is a project module.
+ */
+function pythonImportedConstants(
+  file: string,
+  text: string,
+  roots: string[],
+  aliases: AliasMap,
+): Map<string, PyValue> {
+  const seeds = new Map<string, PyValue>();
+  const lookup = (parts: string[]) =>
+    resolvePythonModule(roots, parts) ?? resolvePythonAlias(roots[0] ?? path.dirname(file), parts, aliases);
+  const bindModule = (prefix: string, target: string) => {
+    if (path.resolve(target) === path.resolve(file)) return;
+    for (const [name, value] of pythonStringConstants(target)) {
+      seeds.set(`${prefix}.${name}`, { kind: "str", value });
+    }
+  };
+  const logical = text.replace(/\\\r?\n/g, " ");
+  for (const rawLine of logical.split("\n")) {
+    const line = rawLine.trim();
+    let m = line.match(/^from\s+(\.?[\w.]*)\s+import\s+(.+)$/);
+    if (m) {
+      const spec = m[1];
+      const dots = spec.match(/^\.*/)?.[0].length ?? 0;
+      const rest = spec.slice(dots).split(".").filter(Boolean);
+      let baseParts: string[];
+      if (dots > 0) {
+        const pkg = pythonPackage(file, roots);
+        if (dots - 1 > pkg.length) continue;
+        baseParts = pkg.slice(0, Math.max(0, pkg.length - (dots - 1)));
+      } else baseParts = [];
+      const moduleParts = [...baseParts, ...rest];
+      const moduleTarget =
+        resolvePythonModule(roots, moduleParts) ??
+        (dots === 0 ? resolvePythonAlias(roots[0] ?? path.dirname(file), moduleParts, aliases) : null);
+      const names = m[2]
+        .replace(/[()]/g, "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+      const constants = moduleTarget && path.resolve(moduleTarget) !== path.resolve(file)
+        ? pythonStringConstants(moduleTarget)
+        : new Map<string, string>();
+      for (const item of names) {
+        const parts = item.split(/\s+as\s+/).map((p) => p.trim());
+        const name = parts[0];
+        const local = parts[1] || name;
+        if (!/^\w+$/.test(name) || !/^\w+$/.test(local)) continue;
+        const constant = constants.get(name);
+        if (constant !== undefined) {
+          seeds.set(local, { kind: "str", value: constant });
+          continue;
+        }
+        const sub =
+          resolvePythonModule(roots, [...moduleParts, name]) ??
+          (dots === 0 ? resolvePythonAlias(roots[0] ?? path.dirname(file), [...moduleParts, name], aliases) : null);
+        if (sub) bindModule(local, sub);
+      }
+      continue;
+    }
+    m = line.match(/^import\s+(.+)$/);
+    if (!m) continue;
+    for (const item of m[1].split(",")) {
+      const parts = item.trim().split(/\s+as\s+/).map((p) => p.trim());
+      const name = parts[0];
+      if (!/^[\w.]+$/.test(name)) continue;
+      const target = lookup(name.split("."));
+      if (!target) continue;
+      bindModule(parts[1] || name, target);
+    }
+  }
+  return seeds;
+}
+
 function pythonEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
   const texts = new Map(
     files.map((file) => [file, stripComments(fs.readFileSync(file, "utf8"), "python")]),
   );
   const analyses = new Map(files.map((file) => [file, analyzePython(file, texts.get(file)!)]));
   const roots = pythonRoots(root, [...analyses.values()]);
+  for (const file of files) {
+    const seeds = pythonImportedConstants(file, texts.get(file)!, roots, aliases);
+    if (seeds.size > 0) analyses.set(file, analyzePython(file, texts.get(file)!, seeds));
+  }
   const edges: Edge[] = [];
   for (const file of files) {
     const text = texts.get(file)!;
@@ -851,10 +1266,23 @@ function pythonEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
 }
 
 // ---------- Java ----------
+/** Blank string, text-block and char literals so names written inside them are not references. */
+function blankJavaLiterals(text: string): string {
+  return text.replace(
+    /"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g,
+    (m) => m.replace(/[^\n]/g, " "),
+  );
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function javaEdges(root: string, files: string[]): Edge[] {
   const bySuffix = new Map<string, string[]>();
   const byPackageDir = new Map<string, string[]>();
   const byDir = new Map<string, { file: string; name: string }[]>();
+  const byFqcn = new Map<string, string[]>();
   for (const file of files) {
     const r = rel(root, file).replace(/\.java$/, "");
     const parts = r.split("/");
@@ -869,6 +1297,13 @@ function javaEdges(root: string, files: string[]): Edge[] {
     const dir = path.dirname(file);
     const name = path.basename(file, ".java");
     byDir.set(dir, [...(byDir.get(dir) ?? []), { file, name }]);
+    const declared = stripComments(fs.readFileSync(file, "utf8"), "java").match(
+      /^\s*package\s+([\w.]+)\s*;/m,
+    );
+    if (declared) {
+      const fqcn = `${declared[1]}.${name}`;
+      byFqcn.set(fqcn, [...(byFqcn.get(fqcn) ?? []), file]);
+    }
   }
   const edges: Edge[] = [];
   for (const file of files) {
@@ -892,12 +1327,19 @@ function javaEdges(root: string, files: string[]): Edge[] {
         if (!m[1] && end < parts.length) break;
       }
     }
+    const code = blankJavaLiterals(text);
     // Same-package references without an import statement.
     const siblings = byDir.get(path.dirname(file)) ?? [];
     for (const sibling of siblings) {
       if (sibling.file === file) continue;
       const re = new RegExp(`\\b${sibling.name}\\b`);
-      if (re.test(text)) edges.push({ from: file, to: sibling.file });
+      if (re.test(code)) edges.push({ from: file, to: sibling.file });
+    }
+    // Fully qualified references to project types written without an import.
+    for (const [fqcn, targets] of byFqcn) {
+      const re = new RegExp(`(?<![\\w.$])${escapeRegExp(fqcn)}(?![\\w$])`);
+      if (!re.test(code)) continue;
+      for (const to of targets) if (to !== file) edges.push({ from: file, to });
     }
   }
   return edges;
@@ -1033,10 +1475,98 @@ function parseRustConcat(args: string): { outDir: boolean; rest: string; literal
   return { outDir, rest, literalOnly };
 }
 
+/**
+ * What build.rs puts at OUT_DIR/<name>, when the repository says so without building:
+ * a copied or include_str! source file, or a literal string written to that file.
+ * Only destinations that mention OUT_DIR (directly or through a variable) count.
+ */
+type RustBuildOutput = { sources: string[]; literals: string[] };
+
+function rustStringLiteral(expr: string): string | null {
+  const e = expr.trim();
+  const raw = e.match(/^r(#*)"([\s\S]*)"\1$/);
+  if (raw) return raw[2];
+  const plain = e.match(/^"([\s\S]*)"$/);
+  if (!plain) return null;
+  return plain[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+}
+
+function rustBuildOutputs(root: string, files: string[]): Map<string, RustBuildOutput> {
+  const out = new Map<string, RustBuildOutput>();
+  const buildFiles = files.filter((file) => path.basename(file) === "build.rs");
+  for (const build of buildFiles) {
+    const text = stripComments(fs.readFileSync(build, "utf8"), "rust");
+    const outVars = new Set<string>(["OUT_DIR"]);
+    for (let pass = 0; pass < 3; pass += 1) {
+      for (const m of text.matchAll(/\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=]+)?=\s*([^;]+);/g)) {
+        const rhs = m[2];
+        if ([...outVars].some((v) => new RegExp(`\\b${v}\\b`).test(rhs))) outVars.add(m[1]);
+      }
+    }
+    const mentionsOut = (expr: string) =>
+      [...outVars].some((v) => new RegExp(`\\b${v}\\b`).test(expr));
+    const destName = (expr: string): string | null => {
+      const e = expr.trim().replace(/^&\s*/, "");
+      if (/^\w+$/.test(e)) {
+        const assign = [...text.matchAll(new RegExp(`\\blet\\s+(?:mut\\s+)?${e}\\s*(?::[^=]+)?=\\s*([^;]+);`, "g"))];
+        if (assign.length !== 1) return null;
+        return destName(assign[0][1]);
+      }
+      if (!mentionsOut(e)) return null;
+      const names = [...e.matchAll(/"([^"]+\.rs)"/g)].map((m) => m[1]);
+      if (names.length === 0) return null;
+      return names[names.length - 1].replace(/^\/+/, "");
+    };
+    const add = (name: string, kind: keyof RustBuildOutput, value: string) => {
+      const entry = out.get(name) ?? { sources: [], literals: [] };
+      if (!entry[kind].includes(value)) entry[kind].push(value);
+      out.set(name, entry);
+    };
+    const sourceFile = (spec: string): string | null => {
+      for (const base of [path.dirname(build), root]) {
+        const candidate = path.resolve(base, spec);
+        if (isFile(candidate) && candidate.endsWith(".rs") && insideRoot(root, candidate)) return candidate;
+      }
+      return null;
+    };
+    for (const m of text.matchAll(/\b(?:std::|tokio::)?fs::(copy|write)\s*\(/g)) {
+      const start = (m.index ?? 0) + m[0].length;
+      const argsText = balancedArgs(text, start);
+      if (argsText === null) continue;
+      const args = splitTopLevel(argsText, ",").map((a) => a.trim());
+      if (args.length < 2) continue;
+      const from = m[1] === "copy" ? args[0] : null;
+      const dest = m[1] === "copy" ? args[1] : args[0];
+      const content = m[1] === "write" ? args.slice(1).join(",") : null;
+      const name = destName(dest);
+      if (!name) continue;
+      if (from !== null) {
+        const spec = rustStringLiteral(from);
+        const source = spec ? sourceFile(spec) : null;
+        if (source) add(name, "sources", source);
+        continue;
+      }
+      if (content === null) continue;
+      const inc = content.trim().match(/^include_str!\s*\(\s*"([^"]+)"\s*\)$/);
+      if (inc) {
+        const source = sourceFile(path.relative(path.dirname(build), path.resolve(path.dirname(build), inc[1]))) ?? sourceFile(inc[1]);
+        const direct = path.resolve(path.dirname(build), inc[1]);
+        if (isFile(direct) && direct.endsWith(".rs")) add(name, "sources", direct);
+        else if (source) add(name, "sources", source);
+        continue;
+      }
+      const literal = rustStringLiteral(content);
+      if (literal !== null) add(name, "literals", literal);
+    }
+  }
+  return out;
+}
+
 function rustEdges(root: string, files: string[]): Edge[] {
   const set = new Set(files.map((file) => path.resolve(file)));
   const crateRoots = rustCrateRoots(root, [...set]);
   const edges: Edge[] = [];
+  let buildOutputs: Map<string, RustBuildOutput> | null = null;
   const parentOf = new Map<string, string>();
 
   for (const file of set) {
@@ -1082,9 +1612,40 @@ function rustEdges(root: string, files: string[]): Edge[] {
         }
         if (!parsed.outDir) continue;
         const rest = parsed.rest.replace(/^\/+/, "");
+        let resolved = false;
         for (const candidate of set) {
           const n = candidate.split(path.sep).join("/");
-          if (candidate !== file && n.endsWith("/" + rest)) edges.push({ from: file, to: candidate });
+          if (candidate !== file && n.endsWith("/" + rest)) {
+            edges.push({ from: file, to: candidate });
+            resolved = true;
+          }
+        }
+        if (resolved) continue;
+        // Not built and not checked in: see whether build.rs copies or writes this file from known content.
+        buildOutputs ??= rustBuildOutputs(root, [...set]);
+        const produced = buildOutputs.get(rest);
+        if (!produced) continue;
+        for (const source of produced.sources) {
+          if (set.has(source) && source !== file) edges.push({ from: file, to: source });
+        }
+        for (const literal of produced.literals) {
+          const body = stripComments(literal, "rust");
+          for (const inc of body.matchAll(/\binclude!\s*\(\s*"([^"]+)"\s*\)/g)) {
+            const candidate = path.resolve(path.dirname(file), inc[1]);
+            if (set.has(candidate) && candidate !== file) edges.push({ from: file, to: candidate });
+          }
+          const names = new Set<string>();
+          for (const u of body.matchAll(/\bcrate::(\w+)/g)) names.add(u[1]);
+          for (const d of body.matchAll(/(?:^|\n)\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g)) names.add(d[1]);
+          for (const name of names) {
+            const target = resolveRustModule(rustModuleDir(file), name, set);
+            if (target && target !== file) edges.push({ from: file, to: target });
+            const crate = crateRoots.find((c) => c !== file);
+            if (crate) {
+              const fromCrate = resolveRustModule(rustModuleDir(crate), name, set);
+              if (fromCrate && fromCrate !== file) edges.push({ from: file, to: fromCrate });
+            }
+          }
         }
       }
     }
@@ -1191,6 +1752,7 @@ export function checkArchitecture(root: string): { code: number; output: string 
   } catch (error) {
     return { code: 1, output: (error as Error).message };
   }
+  jsRootForResolve = path.resolve(root);
   const language = config.language ?? detectLanguage(root);
   if (!language)
     return {
@@ -1204,16 +1766,23 @@ export function checkArchitecture(root: string): { code: number; output: string 
   if (language === "rust") {
     for (const extra of rustOutDirIncludes(root, files)) if (!files.includes(extra)) files.push(extra);
   }
-  const set = new Set(files);
   const aliases = loadAliases(root, config);
-  let edges: Edge[] =
-    language === "js"
-      ? jsEdges(root, files, loadJsContext(root, aliases))
-      : language === "python"
-        ? pythonEdges(root, files, aliases)
-        : language === "java"
-          ? javaEdges(root, files)
-          : rustEdges(root, files);
+  let edges: Edge[] = [];
+  if (language === "js") {
+    // Checked-in build output that has no source counterpart stays in the graph when referenced.
+    const ctx = loadJsContext(root, aliases);
+    for (let round = 0; round < 20; round += 1) {
+      edges = jsEdges(root, files, ctx);
+      const extra = edges
+        .flatMap((edge) => [edge.from, edge.to])
+        .filter((file) => !files.includes(file) && isProjectOutputFile(root, file));
+      if (extra.length === 0) break;
+      for (const file of extra) if (!files.includes(file)) files.push(file);
+    }
+  } else if (language === "python") edges = pythonEdges(root, files, aliases);
+  else if (language === "java") edges = javaEdges(root, files);
+  else edges = rustEdges(root, files);
+  const set = new Set(files);
   edges = edges.filter(
     (edge) => set.has(edge.from) && set.has(edge.to) && edge.from !== edge.to,
   );

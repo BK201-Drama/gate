@@ -58,14 +58,14 @@ Python、Java、Rust 项目也可以初始化，不会为此创建 `package.json
 `gate arch` 读取 `arch.json`，按 import 关系判定。
 
 - `aliases`：可选。把非相对路径的导入前缀映射到目录，例如 `@app/service` → `src/application/service`。
-- JS/TS 还会读取 `tsconfig.json` / `jsconfig.json` 的 `compilerOptions.paths`（`arch.json` 里的 aliases 优先）。
+- JS/TS 还会读取 `tsconfig.json` / `jsconfig.json` 的 `compilerOptions.paths`，并沿 `extends` 读取相对路径或本地文件里的配置（`arch.json` 里的 aliases 优先）。
 
 当前能看到的引用：
 
-- JS/TS：相对路径的 `import`、`export ... from`、`import()`、`require()`，以及上面的别名。裸包名会继续尝试：最近的 `package.json` 里的 `imports`（`#...`）、仓库内 `package.json` 的包名（含 workspace 包及其 `exports` 子路径），以及 `tsconfig.json` / `jsconfig.json` 明确写出的 `baseUrl`。指向仓库外的第三方包（如 `react`）不会产生依赖。包入口如果只指向 `dist` 等被跳过的构建产物，这条依赖看不到。
-- Python：`import`、`from ... import`，包括相对导入；也可用 aliases。从项目根和 `src` 解析。`importlib.import_module`、`__import__` 的模块名如果能在不运行代码的情况下确定，就会纳入：字面量、同一文件里先前赋值为这类表达式的变量、字面量拼接、字段已知的 f-string，以及带已知 `package` 的相对名。`sys.path.append` / `insert` / `extend` / `+=` 同理，支持字面量、变量、`os.path.join` / `dirname` / `abspath`、`pathlib.Path(__file__)` 的 `parent` / `parents[n]` 和 `/`。`pytest.ini`、`tox.ini`、`setup.cfg`、`pyproject.toml` 里的 `pythonpath` 也算模块根。来自环境变量、函数返回值、循环变量等运行时才知道的名字和路径仍然看不到，检查器不会猜测它们。
-- Java：`import` / `import static`，以及同目录下未写 import 的类型名引用。
-- Rust：`mod name;`、`#[path = "..."] mod ...;`（中间隔着其他属性也可以）、字面量 `include!("...")`、字面量拼接的 `include!(concat!(...))`，以及 `use crate::`、`self::`、`super::` 和能解析到本 crate 模块的路径。`include!(concat!(env!("OUT_DIR"), "/x.rs"))` 会在项目已构建时查找 `target/**/build/*/out/` 下的生成文件，或查找仓库里签入的同名路径文件；没构建且没有签入时看不到。过程宏在编译期展开出来的模块不在源码里，仍然看不到。
+- JS/TS：相对路径的 `import`、`export ... from`、`import()`、`require()`，以及上面的别名。裸包名会继续尝试：最近的 `package.json` 里的 `imports`（`#...`）、仓库内 `package.json` 的包名（含 workspace 包及其 `exports` 子路径），以及 `tsconfig.json` / `jsconfig.json` 明确写出（或经 `extends` 继承）的 `baseUrl`。指向仓库外的第三方包（如 `react`）不会产生依赖。包入口、`exports`、`imports` 或导入路径指向 `dist`、`build`、`out` 时，如果能找到对应源码（按 tsconfig 的 `outDir`/`rootDir`，或 `src/` 下、包目录下的同名文件），就记到源码上；找不到源码但构建文件已签入时，把该构建文件纳入依赖图。`node_modules` 下的文件不算项目文件。
+- Python：`import`、`from ... import`，包括相对导入；也可用 aliases。从项目根和 `src` 解析。`importlib.import_module`、`__import__` 的模块名如果能在不运行代码的情况下确定，就会纳入：字面量、同一文件里先前赋值为这类表达式的变量、字面量拼接、字段已知的 f-string，以及带已知 `package` 的相对名。`sys.path.append` / `insert` / `extend` / `+=` 同理，支持字面量、变量、`os.path.join` / `dirname` / `abspath`、`pathlib.Path(__file__)` 的 `parent` / `parents[n]` 和 `/`。`pytest.ini`、`tox.ini`、`setup.cfg`、`pyproject.toml` 里的 `pythonpath` 也算模块根。`for` 循环变量如果遍历的是字符串字面量组成的列表或元组（或赋值为这种字面量的名字），会逐个纳入。从项目内其他文件导入的字符串常量，只要它在那个文件里被赋成静态可知的字符串，也会纳入。来自环境变量、函数返回值、运行时才知道的循环内容等名字和路径仍然看不到，检查器不会猜测它们。
+- Java：`import` / `import static`，同目录下未写 import 的类型名引用，以及未写 import 的全限定项目类型名（如 `demo.ui.Screen`）。注释和字符串里的名字不算引用。
+- Rust：`mod name;`、`#[path = "..."] mod ...;`（中间隔着其他属性也可以）、字面量 `include!("...")`、字面量拼接的 `include!(concat!(...))`，以及 `use crate::`、`self::`、`super::` 和能解析到本 crate 模块的路径。`include!(concat!(env!("OUT_DIR"), "/x.rs"))` 会在项目已构建时查找 `target/**/build/*/out/` 下的生成文件，或查找仓库里签入的同名路径文件；没构建且没有签入时，如果 `build.rs` 用 `fs::copy` 或 `include_str!` 把仓库里的某个 `.rs` 放到这个位置，就记到那个源文件；如果 `build.rs` 写入的是字符串字面量，就按字面量里的 `crate::`、`mod` 和 `include!` 记录。其余情况（例如构建脚本调用代码生成器）看不到。过程宏在编译期展开出来的模块不在源码里，仍然看不到。
 
 ## 开发时
 
