@@ -110,7 +110,7 @@ test("hook templates run the fast tier and never ship", () => {
     const text = fs.readFileSync(path.join(dir, name), "utf8");
     assert.match(text, /--arch-only/, name);
     assert.doesNotMatch(text, /ship|push/, name);
-    assert.match(text, /gate@/, name);
+    assert.match(text, /invoke\.mjs|npx --yes gate@/, name);
   }
 });
 

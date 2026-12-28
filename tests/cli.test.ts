@@ -25,10 +25,10 @@ test("init lays down the workflow and allow passes", () => {
   assert.equal(fs.existsSync(path.join(cwd, ".cursor/hooks.json")), true);
   assert.equal(fs.existsSync(path.join(cwd, ".claude/settings.json")), true);
   assert.equal(fs.existsSync(path.join(cwd, ".codex/hooks.json")), true);
-  assert.match(
-    fs.readFileSync(path.join(cwd, ".github/workflows/gate.yml"), "utf8"),
-    /gate@/,
-  );
+  assert.equal(fs.existsSync(path.join(cwd, ".gate/invoke.mjs")), true);
+  assert.equal(fs.existsSync(path.join(cwd, ".gate/home")), true);
+  assert.equal(fs.existsSync(path.join(cwd, ".github/workflows/gate.yml")), true);
+  assert.match(fs.readFileSync(path.join(cwd, ".github/workflows/gate.yml"), "utf8"), /node \.gate\/invoke\.mjs hook/);
   assert.equal(fs.existsSync(path.join(cwd, ".agents/skills/gate/SKILL.md")), true);
   assert.equal(fs.existsSync(path.join(cwd, "scripts/arch.mjs")), false);
   assert.equal(fs.existsSync(path.join(cwd, "arch.json")), true);

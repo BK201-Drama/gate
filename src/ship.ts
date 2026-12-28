@@ -105,8 +105,42 @@ export function ship(root: string, argv: string[]): number {
   if (dryRun) return stop(0, "gate 和密钥扫描通过，--dry-run 未推送。");
   const pushed = git("push", "origin", `${head}:refs/heads/${branch}`);
   if (!pushed.ok) return stop(2, `推送失败\n${pushed.err}`);
+  const pr = openPullRequest(git, root, branch);
   return stop(
     0,
-    `已推送功能分支 ${branch}（${head.slice(0, 7)}）。请开 PR；PR 打开时由 Codex 审查一次。不要直接推送 main。`,
+    `已推送功能分支 ${branch}（${head.slice(0, 7)}）。${pr}不要直接推送 main。`,
   );
+}
+
+function openPullRequest(
+  git: (...args: string[]) => { ok: boolean; out: string; err: string },
+  root: string,
+  branch: string,
+): string {
+  const remote = git("remote", "get-url", "origin");
+  if (!remote.ok || !/github\.com[:/]/i.test(remote.out))
+    return "请开 PR；PR 打开时由 Codex 审查一次。";
+  const view = spawnSync("gh", ["pr", "view", branch, "--json", "url"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if ((view.status ?? 1) === 0) {
+    try {
+      const url = (JSON.parse(view.stdout || "{}") as { url?: string }).url;
+      if (url) return `已有 PR：${url}。PR 打开时由 Codex 审查一次。`;
+    } catch {
+      // fall through and try to create
+    }
+  }
+  const base = git("rev-parse", "--verify", "-q", "refs/remotes/origin/main").ok ? "main" : "master";
+  const created = spawnSync("gh", ["pr", "create", "--base", base, "--head", branch, "--fill"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if ((created.status ?? 1) === 0) {
+    const url = (created.stdout || "").trim();
+    return `已开 PR${url ? "：" + url : ""}。PR 打开时由 Codex 审查一次。`;
+  }
+  const detail = (created.stderr || created.stdout || created.error?.message || "gh 不可用").trim();
+  return `分支已推送，但没有自动开 PR（${detail}）。请手动开 PR。`;
 }
