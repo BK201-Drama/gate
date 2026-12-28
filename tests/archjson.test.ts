@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const gate = path.join(root, "bin/gate.js");
+
+function project(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "gate-archjson-"));
+}
+
+function write(dir: string, file: string, text: string) {
+  const target = path.join(dir, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, text);
+}
+
+function arch(dir: string) {
+  return spawnSync(process.execPath, [gate, "arch"], { cwd: dir, encoding: "utf8" });
+}
+
+function init(dir: string, args: string[] = []) {
+  return spawnSync(process.execPath, [gate, "init", ...args], { cwd: dir, encoding: "utf8" });
+}
+
+test("arch.json forbid rule fails a forbidden dependency", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "js",
+    layers: { domain: "src/domain/**", application: "src/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+  }));
+  write(dir, "src/application/service.ts", "export const n = 1;\n");
+  write(dir, "src/domain/order.ts", "import { n } from '../application/service.ts';\nexport const id = n;\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+});
+
+test("arch.json can describe older layering and allow the reverse", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "js",
+    layers: { ui: "src/ui/**", data: "src/data/**" },
+    forbid: [{ from: "data", to: ["ui"] }],
+    noCircular: false,
+  }));
+  write(dir, "src/data/store.ts", "export const n = 1;\n");
+  write(dir, "src/ui/page.ts", "import { n } from '../data/store.ts';\nexport const id = n;\n");
+  const result = arch(dir);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+});
+
+test("circular imports fail when noCircular is true", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({ language: "js", layers: {}, forbid: [], noCircular: true }));
+  write(dir, "src/a.ts", "import './b.ts';\n");
+  write(dir, "src/b.ts", "import './a.ts';\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /no-circular/);
+});
+
+test("init does not copy checker sources", () => {
+  const dir = project();
+  const result = init(dir);
+  assert.equal(result.status, 0, result.stderr);
+  for (const file of [
+    "scripts/arch.mjs",
+    "scripts/run-gate.mjs",
+    "scripts/ship.mjs",
+    "scripts/install-git-hook.mjs",
+    ".dependency-cruiser.cjs",
+  ]) {
+    assert.equal(fs.existsSync(path.join(dir, file)), false, file);
+  }
+  assert.equal(fs.existsSync(path.join(dir, "arch.json")), true);
+  assert.equal(fs.existsSync(path.join(dir, "GATE.md")), true);
+  assert.equal(fs.existsSync(path.join(dir, ".gate/version")), true);
+  assert.equal(fs.existsSync(path.join(dir, ".agents/skills/gate/SKILL.md")), true);
+  assert.match(fs.readFileSync(path.join(dir, ".codex/hooks.json"), "utf8"), /npx --yes gate@\d+\.\d+\.\d+ hook --harness codex --arch-only/);
+  assert.match(fs.readFileSync(path.join(dir, "GATE.md"), "utf8"), /gate@\d+\.\d+\.\d+ arch/);
+});
+
+for (const [lang, marker, file] of [
+  ["python", "pyproject.toml", "app.py"],
+  ["java", "pom.xml", "src/main/java/App.java"],
+  ["rust", "Cargo.toml", "src/lib.rs"],
+] as const) {
+  test(`${lang} init does not create package.json`, () => {
+    const dir = project();
+    write(dir, marker, "\n");
+    write(dir, file, "\n");
+    const result = init(dir);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.equal(fs.existsSync(path.join(dir, "package.json")), false);
+    const config = JSON.parse(fs.readFileSync(path.join(dir, "arch.json"), "utf8"));
+    assert.equal(config.language, lang);
+  });
+}
+
+test("python forbidden import fails", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "python",
+    layers: { domain: "app/domain/**", application: "app/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+  }));
+  write(dir, "app/application/service.py", "VALUE = 1\n");
+  write(dir, "app/domain/order.py", "from app.application.service import VALUE\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+});
+
+test("java forbidden import fails", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "java",
+    layers: { domain: "src/main/java/**/domain/**", ui: "src/main/java/**/ui/**" },
+    forbid: [{ from: "domain", to: ["ui"] }],
+    noCircular: true,
+  }));
+  write(dir, "src/main/java/demo/ui/Screen.java", "package demo.ui;\npublic class Screen {}\n");
+  write(dir, "src/main/java/demo/domain/Order.java", "package demo.domain;\nimport demo.ui.Screen;\npublic class Order {}\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-ui/);
+});
+
+test("rust forbidden use fails", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "rust",
+    layers: { domain: "src/domain.rs", ui: "src/ui.rs" },
+    forbid: [{ from: "domain", to: ["ui"] }],
+    noCircular: true,
+  }));
+  write(dir, "src/lib.rs", "mod domain;\nmod ui;\n");
+  write(dir, "src/ui.rs", "pub fn show() {}\n");
+  write(dir, "src/domain.rs", "use crate::ui;\npub fn order() { ui::show(); }\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-ui/);
+});

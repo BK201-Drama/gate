@@ -20,19 +20,19 @@ test("init lays down the workflow and allow passes", () => {
   });
   assert.equal(code, 0);
   assert.equal(fs.existsSync(path.join(cwd, "AGENTS.md")), true);
-  assert.equal(fs.existsSync(path.join(cwd, "scripts/run-gate.mjs")), true);
+  assert.equal(fs.existsSync(path.join(cwd, "scripts/run-gate.mjs")), false);
   assert.equal(fs.existsSync(path.join(cwd, ".githooks/pre-commit")), true);
   assert.equal(fs.existsSync(path.join(cwd, ".cursor/hooks.json")), true);
   assert.equal(fs.existsSync(path.join(cwd, ".claude/settings.json")), true);
   assert.equal(fs.existsSync(path.join(cwd, ".codex/hooks.json")), true);
   assert.match(
     fs.readFileSync(path.join(cwd, ".github/workflows/gate.yml"), "utf8"),
-    /node scripts\/run-gate\.mjs/,
+    /gate@/,
   );
-  assert.equal(fs.existsSync(path.join(cwd, ".cursor/rules/gate.mdc")), true);
-  assert.equal(fs.existsSync(path.join(cwd, "scripts/arch.mjs")), true);
-  assert.equal(fs.existsSync(path.join(cwd, "playwright.config.ts")), true);
-  assert.equal(fs.existsSync(path.join(cwd, ".dependency-cruiser.cjs")), true);
+  assert.equal(fs.existsSync(path.join(cwd, ".agents/skills/gate/SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(cwd, "scripts/arch.mjs")), false);
+  assert.equal(fs.existsSync(path.join(cwd, "arch.json")), true);
+  assert.equal(fs.existsSync(path.join(cwd, ".gate/version")), true);
   const again = main(["init"], {
     cwd,
     gateBin: "node gate.js",

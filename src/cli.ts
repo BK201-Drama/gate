@@ -8,6 +8,9 @@ import { GateRefuse, loadCard, reopen, saveCard } from "./card.ts";
 import { check, type Report, type Runner } from "./check.ts";
 import { demandFromIssue, parseIssueId } from "./issue.ts";
 import { initProject, type InitKind } from "./init.ts";
+import { checkArchitecture, type Language } from "./arch.ts";
+import { runGate } from "./hook.ts";
+import { ship } from "./ship.ts";
 import {
   executeRun,
   spawnCursor,
@@ -41,7 +44,14 @@ export function main(argv: string[], io?: Partial<Io>): number {
     if (command === "ready")
       return readyCommand(cardPath(rest, full.cwd), full);
     if (command === "run") return runCommand(rest, full);
-    full.stdout("refused: use init, allow, check, ready, or run\n");
+    if (command === "arch") {
+      const result = checkArchitecture(full.cwd);
+      if (result.code === 0) full.stdout(`${result.output}\n`);
+      else process.stderr.write(`${result.output}\n`);
+      return result.code;
+    }
+    if (command === "ship") return ship(full.cwd, rest);
+    full.stdout("refused: use init, arch, hook, ship, allow, check, ready, or run\n");
     return 2;
   } catch (error) {
     const message =
@@ -57,7 +67,12 @@ function initCommand(rest: string[], io: Io): number {
   let kind: InitKind = "web";
   let force = false;
   let install = false;
+  let language: Language | undefined;
   for (const arg of rest) {
+    if (arg.startsWith("--lang=")) {
+      const value = arg.slice("--lang=".length);
+      if (value === "js" || value === "python" || value === "java" || value === "rust") language = value;
+    }
     if (arg === "--force") force = true;
     else if (arg === "--install") install = true;
     else if (arg === "--kind") continue;
@@ -70,6 +85,7 @@ function initCommand(rest: string[], io: Io): number {
     force,
     install,
     gateBin: io.gateBin,
+    language,
   });
   io.stdout(`${lines.join("\n")}\n`);
   return 0;
@@ -200,5 +216,11 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  process.exit(main(process.argv.slice(2)));
+  const argv = process.argv.slice(2);
+  if (argv[0] === "hook") {
+    runGate(process.cwd(), argv.slice(1)).then((code) => process.exit(code));
+  } else {
+    process.exit(main(argv));
+  }
 }
+
