@@ -21,6 +21,70 @@ export function gateIsPrivate(): boolean {
   return pkg.private === true;
 }
 
+
+function gitOut(args: string[]): string {
+  const result = spawnSync("git", ["-C", packageRoot(), ...args], { encoding: "utf8" });
+  if ((result.status ?? 1) !== 0) return "";
+  return (result.stdout ?? "").trim();
+}
+
+function httpsRepository(url: string): string {
+  const ssh = url.match(/^git@github\.com:(.+?)(?:\.git)?$/);
+  if (ssh) return `https://github.com/${ssh[1]}.git`;
+  return url;
+}
+
+function gateSource(): { repository: string; ref: string; commit?: string } | null {
+  const repository = httpsRepository(gitOut(["remote", "get-url", "origin"]));
+  if (!repository) return null;
+  const branch = gitOut(["rev-parse", "--abbrev-ref", "HEAD"]);
+  const commit = gitOut(["rev-parse", "HEAD"]);
+  const ref = branch && branch !== "HEAD" ? branch : commit;
+  if (!ref) return null;
+  const source: { repository: string; ref: string; commit?: string } = { repository, ref };
+  if (commit) {
+    const remoteBranches = gitOut(["branch", "-r", "--contains", commit]);
+    if (remoteBranches) source.commit = commit;
+  }
+  return source;
+}
+
+function scriptIsReal(command: string | undefined): boolean {
+  return typeof command === "string" && command.trim().length > 0 && !/no test specified/i.test(command);
+}
+
+function detectAcceptance(cwd: string, language: Language): string | null {
+  const pkgPath = path.join(cwd, "package.json");
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
+      const scripts = pkg.scripts ?? {};
+      for (const name of ["e2e", "test:e2e", "test"]) {
+        if (scriptIsReal(scripts[name])) return `npm run ${name}`;
+      }
+    } catch {
+      // unreadable package.json
+    }
+  }
+  if (language === "python") {
+    const markers = ["pytest.ini", "conftest.py", "tests", "test"];
+    if (markers.some((name) => fs.existsSync(path.join(cwd, name)))) return "python -m pytest";
+    const pyproject = path.join(cwd, "pyproject.toml");
+    if (fs.existsSync(pyproject) && /pytest/.test(fs.readFileSync(pyproject, "utf8"))) return "python -m pytest";
+  }
+  if (language === "java") {
+    if (fs.existsSync(path.join(cwd, "mvnw.cmd")) || fs.existsSync(path.join(cwd, "mvnw")))
+      return process.platform === "win32" ? "mvnw.cmd test" : "./mvnw test";
+    if (fs.existsSync(path.join(cwd, "pom.xml"))) return "mvn test";
+    if (fs.existsSync(path.join(cwd, "gradlew.bat")) || fs.existsSync(path.join(cwd, "gradlew")))
+      return process.platform === "win32" ? "gradlew.bat test" : "./gradlew test";
+    if (fs.existsSync(path.join(cwd, "build.gradle")) || fs.existsSync(path.join(cwd, "build.gradle.kts")))
+      return "gradle test";
+  }
+  if (language === "rust" && fs.existsSync(path.join(cwd, "Cargo.toml"))) return "cargo test";
+  return null;
+}
+
 export function initProject(
   cwd: string,
   options: {
@@ -40,12 +104,16 @@ export function initProject(
     unpublished ? `${invoke} ${args}` : `npx --yes gate@${version} ${args}`;
 
   write(cwd, "arch.json", archJson(language), options.force, written);
-  write(cwd, "GATE.md", gateCard(call("arch")), options.force, written);
+  write(cwd, "GATE.md", gateCard(call("arch"), detectAcceptance(cwd, language)), options.force, written);
   write(cwd, ".gate/version", `${version}\n`, true, written);
   write(cwd, ".gate/invoke.mjs", invokeScript(), true, written);
+  const source = gateSource();
+  if (source) {
+    write(cwd, ".gate/source.json", JSON.stringify(source, null, 2) + "\n", true, written);
+  }
   if (unpublished) {
     write(cwd, ".gate/home", `${packageRoot()}\n`, true, written);
-    written.push("local checker (package is private; not on npm yet)");
+    written.push("local checker hint (ignored by git; other machines use .gate/source.json)");
   } else if (fs.existsSync(path.join(cwd, ".gate/home"))) {
     fs.unlinkSync(path.join(cwd, ".gate/home"));
     written.push("removed .gate/home (published package uses npx)");
@@ -56,16 +124,13 @@ export function initProject(
   write(cwd, ".cursor/hooks.json", cursorHooks(call("hook --harness cursor --arch-only")), options.force, written);
   write(cwd, ".agents/skills/gate/SKILL.md", skill(), options.force, written);
   write(cwd, "AGENTS.md", agentsMd(), options.force, written);
-  if (unpublished) {
-    written.push("skip .github/workflows/gate.yml until gate is published");
-  } else {
-    write(cwd, ".github/workflows/gate.yml", workflow(version), options.force, written);
-  }
+  write(cwd, ".github/workflows/gate.yml", workflow(unpublished), options.force, written);
 
   ensureIgnore(cwd, [
     ".gate/*",
     "!.gate/version",
     "!.gate/invoke.mjs",
+    "!.gate/source.json",
     "GATE.report.json",
     "GATE.arch.report.json",
   ]);
@@ -156,11 +221,14 @@ function archJson(language: Language): string {
   );
 }
 
-function gateCard(archCommand: string): string {
+function gateCard(archCommand: string, acceptance: string | null): string {
+  const acceptanceLine =
+    acceptance ??
+    "node -e \"console.error('gate: 请把 GATE.md 的 acceptance 换成这个项目的验收命令'); process.exit(1)\"";
   return `---
 status: approved
 acceptance:
-  - node -e "console.error('gate: 请把 GATE.md 的 acceptance 换成这个项目的验收命令'); process.exit(1)"
+  - ${acceptanceLine}
 architecture:
   - ${archCommand}
 max_attempts: 3
@@ -177,29 +245,85 @@ function invokeScript(): string {
   return `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const version = fs.readFileSync(path.join(here, "version"), "utf8").trim();
-const homeFile = path.join(here, "home");
 const args = process.argv.slice(2);
-let result;
-if (fs.existsSync(homeFile)) {
-  const home = fs.readFileSync(homeFile, "utf8").trim();
+
+function binOf(home) {
+  if (!home) return null;
   const bin = path.join(home, "bin", "gate.js");
-  if (!fs.existsSync(bin)) {
-    console.error(\`gate: .gate/home 指向的检查器不存在：\${bin}\\n请在本机重新运行 gate init，或发布 gate 后删掉 .gate/home。\`);
+  return fs.existsSync(bin) ? bin : null;
+}
+
+function runBin(bin) {
+  const result = spawnSync(process.execPath, [bin, ...args], { stdio: "inherit" });
+  process.exit(result.status ?? 1);
+}
+
+const fromEnv = binOf(process.env.GATE_HOME);
+if (fromEnv) runBin(fromEnv);
+
+const homeFile = path.join(here, "home");
+if (fs.existsSync(homeFile)) {
+  const local = binOf(fs.readFileSync(homeFile, "utf8").trim());
+  if (local) runBin(local);
+}
+
+const sourceFile = path.join(here, "source.json");
+if (fs.existsSync(sourceFile)) {
+  const source = JSON.parse(fs.readFileSync(sourceFile, "utf8"));
+  const key = String(source.commit || source.ref || version).replace(/[^A-Za-z0-9._-]/g, "_");
+  const cacheRoot = path.join(os.homedir(), ".cache", "gate", "checkers");
+  const cache = path.join(cacheRoot, key);
+  let bin = binOf(cache);
+  if (bin && !source.commit && source.ref && source.ref !== "HEAD") {
+    const fetched = spawnSync("git", ["-C", cache, "fetch", "--depth", "1", "origin", source.ref], { encoding: "utf8" });
+    if ((fetched.status ?? 1) === 0)
+      spawnSync("git", ["-C", cache, "reset", "--hard", "FETCH_HEAD"], { encoding: "utf8" });
+    bin = binOf(cache);
+  }
+  if (!bin) {
+    fs.mkdirSync(cacheRoot, { recursive: true });
+    const tmp = cache + ".tmp-" + process.pid;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    const cloneArgs = ["clone", "--depth", "1"];
+    if (source.ref && source.ref !== "HEAD") cloneArgs.push("--branch", source.ref);
+    cloneArgs.push(source.repository, tmp);
+    const cloned = spawnSync("git", cloneArgs, { encoding: "utf8" });
+    if ((cloned.status ?? 1) !== 0) {
+      console.error("gate: 无法获取检查器 " + source.repository + "\\n" + (cloned.stderr || cloned.stdout || ""));
+      process.exit(2);
+    }
+    if (source.commit) {
+      let checked = spawnSync("git", ["-C", tmp, "checkout", "--quiet", source.commit], { encoding: "utf8" });
+      if ((checked.status ?? 1) !== 0) {
+        spawnSync("git", ["-C", tmp, "fetch", "--depth", "1", "origin", source.commit], { encoding: "utf8" });
+        checked = spawnSync("git", ["-C", tmp, "checkout", "--quiet", source.commit], { encoding: "utf8" });
+      }
+      if ((checked.status ?? 1) !== 0) {
+        console.error("gate: 远程没有提交 " + source.commit + "，改用 " + source.ref);
+      }
+    }
+    fs.rmSync(cache, { recursive: true, force: true });
+    fs.renameSync(tmp, cache);
+    bin = binOf(cache);
+  }
+  if (!bin) {
+    console.error("gate: 取到的检查器里没有 bin/gate.js");
     process.exit(2);
   }
-  result = spawnSync(process.execPath, [bin, ...args], { stdio: "inherit" });
-} else {
-  result = spawnSync("npx", ["--yes", \`gate@\${version}\`, ...args], {
-    stdio: "inherit",
-    shell: true,
-    env: process.env,
-  });
+  runBin(bin);
 }
+
+const result = spawnSync("npx", ["--yes", "gate@" + version, ...args], {
+  stdio: "inherit",
+  shell: true,
+  env: process.env,
+});
 process.exit(result.status ?? 1);
 `;
 }
@@ -259,7 +383,10 @@ function agentsMd(): string {
 `;
 }
 
-function workflow(version: string): string {
+function workflow(unpublished: boolean): string {
+  const run = unpublished
+    ? "node .gate/invoke.mjs hook"
+    : "npx --yes gate@" + gateVersion() + " hook";
   return `name: gate
 on:
   pull_request:
@@ -271,6 +398,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npx --yes gate@${version} hook
+      - run: ${run}
 `;
 }

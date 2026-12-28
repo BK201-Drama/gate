@@ -87,7 +87,10 @@ test("init does not copy checker sources", () => {
   assert.match(fs.readFileSync(path.join(dir, "GATE.md"), "utf8"), /node \.gate\/invoke\.mjs arch/);
   assert.equal(fs.existsSync(path.join(dir, ".gate/invoke.mjs")), true);
   assert.equal(fs.existsSync(path.join(dir, ".gate/home")), true);
-  assert.equal(fs.existsSync(path.join(dir, ".github/workflows/gate.yml")), false);
+  assert.equal(fs.existsSync(path.join(dir, ".github/workflows/gate.yml")), true);
+  const workflow = fs.readFileSync(path.join(dir, ".github/workflows/gate.yml"), "utf8");
+  assert.match(workflow, /node \.gate\/invoke\.mjs hook/);
+  assert.doesNotMatch(workflow, /npx --yes gate@/);
   const home = fs.readFileSync(path.join(dir, ".gate/home"), "utf8").trim();
   assert.equal(fs.existsSync(path.join(home, "bin/gate.js")), true);
 });
@@ -218,4 +221,106 @@ test("local invoke.mjs runs gate arch before publish", () => {
   });
   assert.equal(archResult.status, 0, archResult.stderr + archResult.stdout);
   assert.match(archResult.stdout, /arch: ok/);
+});
+
+test("init records a portable checker source instead of only a machine path", () => {
+  const dir = project();
+  const result = init(dir);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const sourcePath = path.join(dir, ".gate/source.json");
+  assert.equal(fs.existsSync(sourcePath), true);
+  const source = JSON.parse(fs.readFileSync(sourcePath, "utf8"));
+  assert.match(source.repository, /github\.com\/BK201-Drama\/gate/);
+  assert.equal(typeof source.ref, "string");
+  const ignore = fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
+  assert.match(ignore, /!\.gate\/source\.json/);
+});
+
+test("invoke uses source.json when the machine-local home path is missing", () => {
+  const dir = project();
+  assert.equal(init(dir).status, 0);
+  write(dir, ".gate/home", "Z:/missing-gate-home\n");
+  write(dir, ".gate/source.json", JSON.stringify({
+    repository: root,
+    ref: "HEAD",
+  }));
+  write(dir, "src/domain/ok.ts", "export const n = 1;\n");
+  const cacheHome = fs.mkdtempSync(path.join(os.tmpdir(), "gate-cache-"));
+  const archResult = spawnSync(process.execPath, [path.join(dir, ".gate/invoke.mjs"), "arch"], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { ...process.env, HOME: cacheHome, USERPROFILE: cacheHome },
+  });
+  assert.equal(archResult.status, 0, archResult.stderr + archResult.stdout);
+  assert.match(archResult.stdout, /arch: ok/);
+});
+
+test("python importlib literal import is checked", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "python",
+    layers: { domain: "app/domain/**", application: "app/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+  }));
+  write(dir, "app/application/service.py", "VALUE = 1\n");
+  write(dir, "app/domain/order.py", "import importlib\nservice = importlib.import_module('app.application.service')\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+});
+
+test("python sys.path literal adds a module root", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "python",
+    layers: { domain: "app/domain/**", application: "libs/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+  }));
+  write(dir, "libs/application/service.py", "VALUE = 1\n");
+  write(dir, "app/domain/order.py", "import sys\nsys.path.append('libs')\nfrom application.service import VALUE\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+});
+
+test("rust path attribute and include are checked", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "rust",
+    layers: { domain: "src/domain.rs", ui: "src/legacy/screen.rs" },
+    forbid: [{ from: "domain", to: ["ui"] }],
+    noCircular: false,
+  }));
+  write(dir, "src/lib.rs", "mod domain;\n");
+  write(dir, "src/legacy/screen.rs", "pub fn show() {}\n");
+  write(dir, "src/domain.rs", "#[path = \"legacy/screen.rs\"]\nmod screen;\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-ui/);
+
+  const included = project();
+  write(included, "arch.json", JSON.stringify({
+    language: "rust",
+    layers: { domain: "src/domain.rs", ui: "src/ui_part.rs" },
+    forbid: [{ from: "domain", to: ["ui"] }],
+    noCircular: false,
+  }));
+  write(included, "src/ui_part.rs", "pub fn show() {}\n");
+  write(included, "src/domain.rs", "include!(\"ui_part.rs\");\n");
+  const includedResult = arch(included);
+  assert.equal(includedResult.status, 1, includedResult.stderr + includedResult.stdout);
+  assert.match(includedResult.stderr, /domain-must-not-depend-on-ui/);
+});
+
+test("init writes a detected acceptance command when the project has tests", () => {
+  const dir = project();
+  write(dir, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+  write(dir, "src/lib.rs", "\n");
+  const result = init(dir);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const card = fs.readFileSync(path.join(dir, "GATE.md"), "utf8");
+  assert.match(card, /cargo test/);
+  assert.doesNotMatch(card, /请把 GATE.md 的 acceptance/);
 });

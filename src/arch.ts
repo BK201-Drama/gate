@@ -214,9 +214,23 @@ function jsEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
 }
 
 // ---------- Python ----------
-function pythonRoots(root: string): string[] {
+function pythonRoots(root: string, files: string[] = []): string[] {
   const roots = [root];
   if (fs.existsSync(path.join(root, "src"))) roots.push(path.join(root, "src"));
+  const add = (dir: string) => {
+    const resolved = path.resolve(dir);
+    if (!roots.includes(resolved) && fs.existsSync(resolved)) roots.push(resolved);
+  };
+  for (const file of files) {
+    const text = stripComments(fs.readFileSync(file, "utf8"), "python");
+    for (const match of text.matchAll(/sys\.path\.(?:append|insert)\(\s*(?:\d+\s*,\s*)?["']([^"']+)["']\s*\)/g)) {
+      add(path.resolve(root, match[1]));
+      add(path.resolve(path.dirname(file), match[1]));
+    }
+    for (const match of text.matchAll(/sys\.path\.(?:append|insert)\(\s*(?:\d+\s*,\s*)?os\.path\.join\(\s*os\.path\.dirname\(\s*(?:__file__|os\.path\.abspath\(\s*__file__\s*\))\s*\)\s*,\s*["']([^"']+)["']\s*\)\s*\)/g)) {
+      add(path.resolve(path.dirname(file), match[1]));
+    }
+  }
   return roots;
 }
 
@@ -253,7 +267,7 @@ function resolvePythonAlias(
 }
 
 function pythonEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
-  const roots = pythonRoots(root);
+  const roots = pythonRoots(root, files);
   const edges: Edge[] = [];
   for (const file of files) {
     const text = stripComments(fs.readFileSync(file, "utf8"), "python");
@@ -299,6 +313,12 @@ function pythonEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
           (dots === 0 ? resolvePythonAlias(root, [...moduleParts, name], aliases) : null);
         if (sub) edges.push({ from: file, to: sub });
       }
+    }
+    for (const match of text.matchAll(/(?:importlib\.import_module|import_module|__import__)\(\s*["']([\w.]+)["']/g)) {
+      const parts = match[1].split(".").filter(Boolean);
+      const to =
+        resolvePythonModule(roots, parts) ?? resolvePythonAlias(root, parts, aliases);
+      if (to) edges.push({ from: file, to });
     }
   }
   return edges;
@@ -426,13 +446,30 @@ function rustEdges(root: string, files: string[]): Edge[] {
 
   for (const file of set) {
     const text = stripComments(fs.readFileSync(file, "utf8"), "rust");
-    for (const raw of text.split("\n")) {
-      const m = raw.trim().match(/^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/);
-      if (!m) continue;
-      const to = resolveRustModule(rustModuleDir(file), m[1], set);
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const raw = lines[i].trim();
+      const inline = raw.match(/^#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/);
+      const prev = i > 0 ? lines[i - 1].trim() : "";
+      const pathAttr = prev.match(/^#\[path\s*=\s*"([^"]+)"\]$/);
+      const modDecl = raw.match(/^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/);
+      let to: string | null = null;
+      if (inline) {
+        const candidate = path.resolve(path.dirname(file), inline[1]);
+        if (set.has(candidate)) to = candidate;
+      } else if (modDecl && pathAttr) {
+        const candidate = path.resolve(path.dirname(file), pathAttr[1]);
+        if (set.has(candidate)) to = candidate;
+      } else if (modDecl) {
+        to = resolveRustModule(rustModuleDir(file), modDecl[1], set);
+      }
       if (to) {
         edges.push({ from: file, to });
         parentOf.set(to, file);
+      }
+      for (const inc of raw.matchAll(/\binclude!\s*\(\s*"([^"]+)"\s*\)/g)) {
+        const candidate = path.resolve(path.dirname(file), inc[1]);
+        if (set.has(candidate) && candidate !== file) edges.push({ from: file, to: candidate });
       }
     }
   }

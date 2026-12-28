@@ -25,18 +25,20 @@ npx gate init
 - `arch.json`：这个项目的架构规则
 - `GATE.md`：长期检查命令
 - `.gate/version`：锁定的检查器版本
-- `.gate/invoke.mjs`：统一入口。未发布时读 `.gate/home` 指向本机 gate；发布后走 `npx gate@<版本>`
-- `.gate/home`：仅未发布时写入，指向本机 gate 安装目录（已 gitignore）
+- `.gate/invoke.mjs`：统一入口。先看 `GATE_HOME` 和本机 `.gate/home`；路径不存在时按 `.gate/source.json` 把检查器取到用户缓存，不把检查器源码放进项目
+- `.gate/source.json`：检查器的 git 仓库和分支。换机器不用重写本机路径
+- `.gate/home`：仅未发布时写入的本机提示，已 gitignore。路径失效时会被跳过
 - `.codex/hooks.json`、`.claude/settings.json`、`.cursor/hooks.json`：一轮结束时调用 invoke，只查架构
 - `.githooks/pre-commit`：提交前只查架构
 - `.agents/skills/gate/SKILL.md`：失败后按原文改代码
 - `AGENTS.md`
+- `.github/workflows/gate.yml`：PR 上运行完整 gate。未发布时调用 `node .gate/invoke.mjs hook`，不调用下载不到的 `npx gate@0.1.0`
 
 Python、Java、Rust 项目也可以初始化，不会为此创建 `package.json`。检查器本身用 Node 运行，所以执行检查的电脑需要 Node。项目语言可以不是 JS。
 
 可用 `--lang=js`、`--lang=python`、`--lang=java`、`--lang=rust` 指定语言。
 
-当前包仍是 `private`，没有发布。未发布时 GitHub Actions 工作流不会写入；发布并把 `private` 去掉后再 `init --force` 会补上。
+当前包仍是 `private`，没有发布。未发布时 PR 检查通过项目里的 `.gate/invoke.mjs` 获取检查器。若当前提交还没推到远程，其他机器拿到的是该分支在远程上的版本。
 
 ## 架构规则
 
@@ -61,9 +63,9 @@ Python、Java、Rust 项目也可以初始化，不会为此创建 `package.json
 当前能看到的引用：
 
 - JS/TS：相对路径的 `import`、`export ... from`、`import()`、`require()`，以及上面的别名。不解析裸包名。
-- Python：`import`、`from ... import`，包括相对导入；也可用 aliases。从项目根和 `src` 解析。不处理运行时改 `sys.path` 或 `importlib`。
+- Python：`import`、`from ... import`，包括相对导入；也可用 aliases。从项目根和 `src` 解析。字面量的 `importlib.import_module("...")`、`__import__("...")`，以及字面量的 `sys.path.append` / `insert` 会纳入。变量形式的动态导入和运行时计算出来的路径仍看不到。
 - Java：`import` / `import static`，以及同目录下未写 import 的类型名引用。
-- Rust：`mod name;`，以及 `use crate::`、`self::`、`super::` 和能解析到本 crate 模块的路径。不处理宏生成的模块。
+- Rust：`mod name;`、`#[path = "..."] mod ...;`、字面量 `include!("...")`，以及 `use crate::`、`self::`、`super::` 和能解析到本 crate 模块的路径。过程宏或 `OUT_DIR` 生成的模块仍看不到。
 
 ## 开发时
 
@@ -94,4 +96,6 @@ node bin/gate.js ship
 node .gate/invoke.mjs ship
 ```
 
-依次跑完整 gate 和本地密钥扫描，通过后只推送当前功能分支。不要直接推送 main。然后开 PR。PR 打开时由 Codex 做一次审查。ship 不再做本地 AI 审查。`gate ship --dry-run` 只检查不推送。
+依次跑完整 gate 和本地密钥扫描，通过后只推送当前功能分支。不要直接推送 main。远程是 GitHub 且本机有 `gh` 时，ship 会打开或复用该分支的 PR。`gh` 不可用时，推送仍然成功，并提示手动开 PR。PR 打开时由 Codex 做一次审查。ship 不再做本地 AI 审查。`gate ship --dry-run` 只检查不推送，也不开 PR。
+
+`gate init` 会尽量登记已有的验收命令：`npm run e2e` / `test`、`python -m pytest`、Maven/Gradle 的 `test`、`cargo test`。找不到时仍留下需要替换的失败占位，避免在没有验收命令时假装通过。
