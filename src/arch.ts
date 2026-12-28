@@ -3,11 +3,13 @@ import path from "node:path";
 
 export type Language = "js" | "python" | "java" | "rust";
 
-type ArchConfig = {
+export type ArchConfig = {
   language?: Language;
   layers?: Record<string, string | string[]>;
   forbid?: { from: string; to: string[] }[];
   noCircular?: boolean;
+  /** Import prefix -> directory or file, e.g. { "@domain": "src/domain" }. */
+  aliases?: Record<string, string>;
 };
 
 const SKIP_DIRS = new Set([
@@ -81,7 +83,7 @@ function globToRegExp(glob: string): RegExp {
         } else re += ".*";
       } else re += "[^/]*";
     } else if (c === "?") re += "[^/]";
-    else re += "\.+^${}()|[]/".includes(c) ? "\\" + c : c;
+    else re += ("\\.+^$" + "{}" + "()|[]/").includes(c) ? "\\" + c : c;
   }
   return new RegExp(`^${re}$`);
 }
@@ -111,12 +113,74 @@ function existing(candidates: string[]): string | null {
   return null;
 }
 
+// ---------- aliases (arch.json + tsconfig/jsconfig) ----------
+type AliasMap = { prefix: string; target: string }[];
+
+function loadTsconfigAliases(root: string): AliasMap {
+  const out: AliasMap = [];
+  for (const name of ["tsconfig.json", "jsconfig.json"]) {
+    const file = path.join(root, name);
+    if (!fs.existsSync(file)) continue;
+    let raw: string;
+    try {
+      raw = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+      // strip // and /* */ comments commonly found in tsconfig
+      raw = raw.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+      const parsed = JSON.parse(raw) as {
+        compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> };
+      };
+      const baseUrl = parsed.compilerOptions?.baseUrl ?? ".";
+      const paths = parsed.compilerOptions?.paths ?? {};
+      for (const [key, targets] of Object.entries(paths)) {
+        const prefix = key.replace(/\/?\*$/, "");
+        const target = (targets[0] ?? "").replace(/\/?\*$/, "");
+        if (!prefix || !target) continue;
+        out.push({
+          prefix,
+          target: path.resolve(root, baseUrl, target),
+        });
+      }
+    } catch {
+      // ignore unreadable tsconfig
+    }
+  }
+  return out;
+}
+
+function loadAliases(root: string, config: ArchConfig): AliasMap {
+  const out: AliasMap = [];
+  for (const [key, target] of Object.entries(config.aliases ?? {})) {
+    const prefix = key.replace(/\/?\*$/, "");
+    if (!prefix) continue;
+    out.push({ prefix, target: path.resolve(root, target.replace(/\/?\*$/, "")) });
+  }
+  // arch.json aliases win over tsconfig on the same prefix
+  const fromTs = loadTsconfigAliases(root).filter(
+    (alias) => !out.some((existingAlias) => existingAlias.prefix === alias.prefix),
+  );
+  return [...out, ...fromTs].sort((a, b) => b.prefix.length - a.prefix.length);
+}
+
+function resolveAlias(
+  root: string,
+  spec: string,
+  aliases: AliasMap,
+  tryFiles: (base: string) => string | null,
+): string | null {
+  for (const alias of aliases) {
+    if (spec === alias.prefix || spec.startsWith(alias.prefix + "/")) {
+      const rest = spec.slice(alias.prefix.length).replace(/^\//, "");
+      const base = rest ? path.join(alias.target, rest) : alias.target;
+      return tryFiles(base);
+    }
+  }
+  return null;
+}
+
 // ---------- JS / TS ----------
 const JS_EXT = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
 
-function resolveJs(fromFile: string, spec: string): string | null {
-  if (!spec.startsWith(".")) return null;
-  const base = path.resolve(path.dirname(fromFile), spec);
+function resolveJsFile(base: string): string | null {
   const swapped = base.replace(/\.(js|mjs|cjs|jsx)$/, "");
   const candidates = [
     base,
@@ -128,14 +192,21 @@ function resolveJs(fromFile: string, spec: string): string | null {
   return found && EXT.js.test(found) ? found : null;
 }
 
-function jsEdges(files: string[]): Edge[] {
+function resolveJs(fromFile: string, spec: string, aliases: AliasMap, root: string): string | null {
+  if (spec.startsWith(".")) {
+    return resolveJsFile(path.resolve(path.dirname(fromFile), spec));
+  }
+  return resolveAlias(root, spec, aliases, resolveJsFile);
+}
+
+function jsEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
   const edges: Edge[] = [];
   const re =
     /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)["']([^"'\n]+)["']/gm;
   for (const file of files) {
     const text = stripComments(fs.readFileSync(file, "utf8"), "js");
     for (const match of text.matchAll(re)) {
-      const to = resolveJs(file, match[1]);
+      const to = resolveJs(file, match[1], aliases, root);
       if (to) edges.push({ from: file, to });
     }
   }
@@ -160,7 +231,6 @@ function resolvePythonModule(roots: string[], parts: string[]): string | null {
 }
 
 function pythonPackage(file: string, roots: string[]): string[] {
-  // Package parts of the directory containing file, relative to the closest root.
   let best: string | null = null;
   for (const base of roots) {
     const r = path.relative(base, path.dirname(file));
@@ -170,7 +240,19 @@ function pythonPackage(file: string, roots: string[]): string[] {
   return best ? best.split(path.sep).filter(Boolean) : [];
 }
 
-function pythonEdges(root: string, files: string[]): Edge[] {
+function resolvePythonAlias(
+  root: string,
+  parts: string[],
+  aliases: AliasMap,
+): string | null {
+  if (parts.length === 0) return null;
+  const spec = parts.join("/");
+  return resolveAlias(root, spec, aliases, (base) =>
+    existing([base + ".py", path.join(base, "__init__.py"), base]),
+  );
+}
+
+function pythonEdges(root: string, files: string[], aliases: AliasMap): Edge[] {
   const roots = pythonRoots(root);
   const edges: Edge[] = [];
   for (const file of files) {
@@ -183,12 +265,14 @@ function pythonEdges(root: string, files: string[]): Edge[] {
         for (const item of m[1].split(",")) {
           const name = item.trim().split(/\s+as\s+/)[0].trim();
           if (!/^[\w.]+$/.test(name)) continue;
-          const to = resolvePythonModule(roots, name.split("."));
+          const parts = name.split(".");
+          const to =
+            resolvePythonModule(roots, parts) ?? resolvePythonAlias(root, parts, aliases);
           if (to) edges.push({ from: file, to });
         }
         continue;
       }
-      m = line.match(/^from\s+(\.*[\w.]*)\s+import\s+(.+)$/);
+      m = line.match(/^from\s+(\.?[\w.]*)\s+import\s+(.+)$/);
       if (!m) continue;
       const spec = m[1];
       const dots = spec.match(/^\.*/)?.[0].length ?? 0;
@@ -196,8 +280,8 @@ function pythonEdges(root: string, files: string[]): Edge[] {
       let baseParts: string[];
       if (dots > 0) {
         const pkg = pythonPackage(file, roots);
-        baseParts = pkg.slice(0, Math.max(0, pkg.length - (dots - 1)));
         if (dots - 1 > pkg.length) continue;
+        baseParts = pkg.slice(0, Math.max(0, pkg.length - (dots - 1)));
       } else baseParts = [];
       const moduleParts = [...baseParts, ...rest];
       const names = m[2]
@@ -205,10 +289,14 @@ function pythonEdges(root: string, files: string[]): Edge[] {
         .split(",")
         .map((item) => item.trim().split(/\s+as\s+/)[0].trim())
         .filter((item) => /^\w+$/.test(item));
-      const moduleTarget = resolvePythonModule(roots, moduleParts);
+      const moduleTarget =
+        resolvePythonModule(roots, moduleParts) ??
+        (dots === 0 ? resolvePythonAlias(root, moduleParts, aliases) : null);
       if (moduleTarget) edges.push({ from: file, to: moduleTarget });
       for (const name of names) {
-        const sub = resolvePythonModule(roots, [...moduleParts, name]);
+        const sub =
+          resolvePythonModule(roots, [...moduleParts, name]) ??
+          (dots === 0 ? resolvePythonAlias(root, [...moduleParts, name], aliases) : null);
         if (sub) edges.push({ from: file, to: sub });
       }
     }
@@ -220,6 +308,7 @@ function pythonEdges(root: string, files: string[]): Edge[] {
 function javaEdges(root: string, files: string[]): Edge[] {
   const bySuffix = new Map<string, string[]>();
   const byPackageDir = new Map<string, string[]>();
+  const byDir = new Map<string, { file: string; name: string }[]>();
   for (const file of files) {
     const r = rel(root, file).replace(/\.java$/, "");
     const parts = r.split("/");
@@ -227,12 +316,13 @@ function javaEdges(root: string, files: string[]): Edge[] {
       const key = parts.slice(i).join("/");
       bySuffix.set(key, [...(bySuffix.get(key) ?? []), file]);
     }
-    const dir = parts.slice(0, -1).join("/");
     for (let i = 0; i <= parts.length - 1; i += 1) {
       const key = parts.slice(i, -1).join("/");
       byPackageDir.set(key, [...(byPackageDir.get(key) ?? []), file]);
     }
-    void dir;
+    const dir = path.dirname(file);
+    const name = path.basename(file, ".java");
+    byDir.set(dir, [...(byDir.get(dir) ?? []), { file, name }]);
   }
   const edges: Edge[] = [];
   for (const file of files) {
@@ -247,7 +337,6 @@ function javaEdges(root: string, files: string[]): Edge[] {
         continue;
       }
       const parts = name.split(".");
-      // import a.b.C, or static a.b.C.member / nested class: drop trailing segments until a file matches.
       for (let end = parts.length; end >= 1; end -= 1) {
         const hits = bySuffix.get(parts.slice(0, end).join("/"));
         if (hits && hits.length > 0) {
@@ -256,6 +345,13 @@ function javaEdges(root: string, files: string[]): Edge[] {
         }
         if (!m[1] && end < parts.length) break;
       }
+    }
+    // Same-package references without an import statement.
+    const siblings = byDir.get(path.dirname(file)) ?? [];
+    for (const sibling of siblings) {
+      if (sibling.file === file) continue;
+      const re = new RegExp(`\\b${sibling.name}\\b`);
+      if (re.test(text)) edges.push({ from: file, to: sibling.file });
     }
   }
   return edges;
@@ -271,7 +367,13 @@ function rustModuleDir(file: string): string {
 function rustCrateRoots(root: string, files: string[]): string[] {
   return files.filter((file) => {
     const r = rel(root, file);
-    return r === "src/lib.rs" || r === "src/main.rs" || r === "lib.rs" || r === "main.rs" || /^src\/bin\/[^/]+\.rs$/.test(r);
+    return (
+      r === "src/lib.rs" ||
+      r === "src/main.rs" ||
+      r === "lib.rs" ||
+      r === "main.rs" ||
+      /^src\/bin\/[^/]+\.rs$/.test(r)
+    );
   });
 }
 
@@ -348,11 +450,16 @@ function rustEdges(root: string, files: string[]): Edge[] {
 
   for (const file of set) {
     const text = stripComments(fs.readFileSync(file, "utf8"), "rust");
-    const statements = text.split("\n").filter((line) => /^(?:pub(?:\([^)]*\))?\s+)?use\s+/.test(line.trim()) && line.includes(";"));
+    const statements = text
+      .split("\n")
+      .filter((line) => /^(?:pub(?:\([^)]*\))?\s+)?use\s+/.test(line.trim()) && line.includes(";"));
     for (const statement of statements) {
       const spec = statement.replace(/^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+/, "").replace(/;$/, "");
       for (const item of expandRustUse(spec)) {
-        const segments = item.split("::").filter(Boolean).map((s) => s.replace(/as\w+$/, ""));
+        const segments = item
+          .split("::")
+          .filter(Boolean)
+          .map((s) => s.replace(/as\w+$/, ""));
         if (segments.length === 0) continue;
         let dir: string | null = null;
         let index = 0;
@@ -374,7 +481,6 @@ function rustEdges(root: string, files: string[]): Edge[] {
           if (!current) continue;
           dir = rustModuleDir(current);
         } else {
-          // Bare paths may name a module of this crate declared at the crate root.
           const crate = crateRootOf(file);
           if (!crate) continue;
           dir = rustModuleDir(crate);
@@ -395,7 +501,8 @@ function rustEdges(root: string, files: string[]): Edge[] {
 
 function loadConfig(root: string): ArchConfig {
   const file = path.join(root, "arch.json");
-  if (!fs.existsSync(file)) throw new Error("arch: 没有 arch.json。先运行 gate init，再按项目架构修改 arch.json。");
+  if (!fs.existsSync(file))
+    throw new Error("arch: 没有 arch.json。先运行 gate init，再按项目架构修改 arch.json。");
   let parsed: unknown;
   try {
     parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
@@ -414,6 +521,13 @@ function loadConfig(root: string): ArchConfig {
   }
   if (config.language && !(config.language in EXT))
     throw new Error(`arch: 不支持的 language ${config.language}，可用 js、python、java、rust`);
+  if (config.aliases) {
+    if (typeof config.aliases !== "object" || Array.isArray(config.aliases))
+      throw new Error("arch: aliases 必须是对象");
+    for (const [key, value] of Object.entries(config.aliases))
+      if (typeof key !== "string" || typeof value !== "string")
+        throw new Error("arch: aliases 的键和值都必须是字符串");
+  }
   return config;
 }
 
@@ -426,21 +540,27 @@ export function checkArchitecture(root: string): { code: number; output: string 
   }
   const language = config.language ?? detectLanguage(root);
   if (!language)
-    return { code: 1, output: "arch: 识别不出语言，请在 arch.json 里写 language：js、python、java 或 rust" };
+    return {
+      code: 1,
+      output: "arch: 识别不出语言，请在 arch.json 里写 language：js、python、java 或 rust",
+    };
 
   const files = walkAll(root)
     .filter((file) => EXT[language].test(file))
     .map((file) => path.resolve(file));
   const set = new Set(files);
+  const aliases = loadAliases(root, config);
   let edges: Edge[] =
     language === "js"
-      ? jsEdges(files)
+      ? jsEdges(root, files, aliases)
       : language === "python"
-        ? pythonEdges(root, files)
+        ? pythonEdges(root, files, aliases)
         : language === "java"
           ? javaEdges(root, files)
           : rustEdges(root, files);
-  edges = edges.filter((edge) => set.has(edge.from) && set.has(edge.to) && edge.from !== edge.to || set.has(edge.from) && set.has(edge.to));
+  edges = edges.filter(
+    (edge) => set.has(edge.from) && set.has(edge.to) && edge.from !== edge.to,
+  );
 
   const layerMatchers = Object.entries(config.layers ?? {}).map(([name, patterns]) => ({
     name,
@@ -448,7 +568,9 @@ export function checkArchitecture(root: string): { code: number; output: string 
   }));
   const layersOf = (file: string) => {
     const r = rel(root, file);
-    return layerMatchers.filter((layer) => layer.patterns.some((p) => p.test(r))).map((l) => l.name);
+    return layerMatchers
+      .filter((layer) => layer.patterns.some((p) => p.test(r)))
+      .map((l) => l.name);
   };
 
   const errors: string[] = [];
@@ -467,7 +589,9 @@ export function checkArchitecture(root: string): { code: number; output: string 
       if (!fromLayers.includes(rule.from)) continue;
       for (const target of rule.to)
         if (toLayers.includes(target))
-          report(`${rule.from}-must-not-depend-on-${target}: ${rel(root, edge.from)} -> ${rel(root, edge.to)}`);
+          report(
+            `${rule.from}-must-not-depend-on-${target}: ${rel(root, edge.from)} -> ${rel(root, edge.to)}`,
+          );
     }
   }
 

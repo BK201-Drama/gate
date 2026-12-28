@@ -83,8 +83,13 @@ test("init does not copy checker sources", () => {
   assert.equal(fs.existsSync(path.join(dir, "GATE.md")), true);
   assert.equal(fs.existsSync(path.join(dir, ".gate/version")), true);
   assert.equal(fs.existsSync(path.join(dir, ".agents/skills/gate/SKILL.md")), true);
-  assert.match(fs.readFileSync(path.join(dir, ".codex/hooks.json"), "utf8"), /npx --yes gate@\d+\.\d+\.\d+ hook --harness codex --arch-only/);
-  assert.match(fs.readFileSync(path.join(dir, "GATE.md"), "utf8"), /gate@\d+\.\d+\.\d+ arch/);
+  assert.match(fs.readFileSync(path.join(dir, ".codex/hooks.json"), "utf8"), /node \.gate\/invoke\.mjs hook --harness codex --arch-only/);
+  assert.match(fs.readFileSync(path.join(dir, "GATE.md"), "utf8"), /node \.gate\/invoke\.mjs arch/);
+  assert.equal(fs.existsSync(path.join(dir, ".gate/invoke.mjs")), true);
+  assert.equal(fs.existsSync(path.join(dir, ".gate/home")), true);
+  assert.equal(fs.existsSync(path.join(dir, ".github/workflows/gate.yml")), false);
+  const home = fs.readFileSync(path.join(dir, ".gate/home"), "utf8").trim();
+  assert.equal(fs.existsSync(path.join(home, "bin/gate.js")), true);
 });
 
 for (const [lang, marker, file] of [
@@ -148,4 +153,69 @@ test("rust forbidden use fails", () => {
   const result = arch(dir);
   assert.equal(result.status, 1, result.stderr + result.stdout);
   assert.match(result.stderr, /domain-must-not-depend-on-ui/);
+});
+
+test("js arch.json aliases resolve non-relative imports", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "js",
+    layers: { domain: "src/domain/**", application: "src/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+    aliases: { "@app": "src/application" },
+  }));
+  write(dir, "src/application/service.ts", "export const n = 1;\n");
+  write(dir, "src/domain/order.ts", "import { n } from '@app/service.ts';\nexport const id = n;\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+});
+
+test("js tsconfig paths are used when aliases are omitted", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "js",
+    layers: { domain: "src/domain/**", application: "src/application/**" },
+    forbid: [{ from: "domain", to: ["application"] }],
+    noCircular: true,
+  }));
+  write(dir, "tsconfig.json", JSON.stringify({
+    compilerOptions: { baseUrl: ".", paths: { "@app/*": ["src/application/*"] } },
+  }));
+  write(dir, "src/application/service.ts", "export const n = 1;\n");
+  write(dir, "src/domain/order.ts", "import { n } from '@app/service.ts';\nexport const id = n;\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-application/);
+});
+
+test("java same-package type use without import is detected", () => {
+  const dir = project();
+  write(dir, "arch.json", JSON.stringify({
+    language: "java",
+    layers: {
+      domain: "src/main/java/demo/domain/Order.java",
+      helper: "src/main/java/demo/domain/Helper.java",
+    },
+    forbid: [{ from: "domain", to: ["helper"] }],
+    noCircular: true,
+  }));
+  write(dir, "src/main/java/demo/domain/Helper.java", "package demo.domain;\npublic class Helper {}\n");
+  write(dir, "src/main/java/demo/domain/Order.java", "package demo.domain;\npublic class Order { Helper h; }\n");
+  const result = arch(dir);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /domain-must-not-depend-on-helper/);
+});
+
+test("local invoke.mjs runs gate arch before publish", () => {
+  const dir = project();
+  const result = init(dir);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  write(dir, "src/domain/ok.ts", "export const n = 1;\n");
+  const archResult = spawnSync(process.execPath, [path.join(dir, ".gate/invoke.mjs"), "arch"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(archResult.status, 0, archResult.stderr + archResult.stdout);
+  assert.match(archResult.stdout, /arch: ok/);
 });

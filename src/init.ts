@@ -6,9 +6,19 @@ import { detectLanguage, type Language } from "./arch.ts";
 
 export type InitKind = "web" | "mini";
 
+function packageRoot(): string {
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+}
+
 export function gateVersion(): string {
-  const pkg = path.join(path.dirname(fileURLToPath(import.meta.url)), "../package.json");
-  return (JSON.parse(fs.readFileSync(pkg, "utf8")) as { version: string }).version;
+  return (JSON.parse(fs.readFileSync(path.join(packageRoot(), "package.json"), "utf8")) as { version: string }).version;
+}
+
+export function gateIsPrivate(): boolean {
+  const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot(), "package.json"), "utf8")) as {
+    private?: boolean;
+  };
+  return pkg.private === true;
 }
 
 export function initProject(
@@ -24,20 +34,41 @@ export function initProject(
   const written: string[] = [];
   const version = gateVersion();
   const language = options.language ?? detectLanguage(cwd) ?? "js";
-  const call = (args: string) => `npx --yes gate@${version} ${args}`;
+  const unpublished = gateIsPrivate();
+  const invoke = "node .gate/invoke.mjs";
+  const call = (args: string) =>
+    unpublished ? `${invoke} ${args}` : `npx --yes gate@${version} ${args}`;
 
   write(cwd, "arch.json", archJson(language), options.force, written);
-  write(cwd, "GATE.md", gateCard(version), options.force, written);
-  write(cwd, ".gate/version", `${version}\n`, options.force, written);
+  write(cwd, "GATE.md", gateCard(call("arch")), options.force, written);
+  write(cwd, ".gate/version", `${version}\n`, true, written);
+  write(cwd, ".gate/invoke.mjs", invokeScript(), true, written);
+  if (unpublished) {
+    write(cwd, ".gate/home", `${packageRoot()}\n`, true, written);
+    written.push("local checker (package is private; not on npm yet)");
+  } else if (fs.existsSync(path.join(cwd, ".gate/home"))) {
+    fs.unlinkSync(path.join(cwd, ".gate/home"));
+    written.push("removed .gate/home (published package uses npx)");
+  }
   write(cwd, ".githooks/pre-commit", preCommit(call("hook --arch-only")), options.force, written);
   write(cwd, ".codex/hooks.json", codexHooks(call("hook --harness codex --arch-only")), options.force, written);
   write(cwd, ".claude/settings.json", codexHooks(call("hook --harness claude --arch-only")), options.force, written);
   write(cwd, ".cursor/hooks.json", cursorHooks(call("hook --harness cursor --arch-only")), options.force, written);
   write(cwd, ".agents/skills/gate/SKILL.md", skill(), options.force, written);
   write(cwd, "AGENTS.md", agentsMd(), options.force, written);
-  write(cwd, ".github/workflows/gate.yml", workflow(version), options.force, written);
+  if (unpublished) {
+    written.push("skip .github/workflows/gate.yml until gate is published");
+  } else {
+    write(cwd, ".github/workflows/gate.yml", workflow(version), options.force, written);
+  }
 
-  ensureIgnore(cwd, [".gate/*", "!.gate/version", "GATE.report.json", "GATE.arch.report.json"]);
+  ensureIgnore(cwd, [
+    ".gate/*",
+    "!.gate/version",
+    "!.gate/invoke.mjs",
+    "GATE.report.json",
+    "GATE.arch.report.json",
+  ]);
   written.push(installGitHook(cwd) ? "git hook" : "git hook skipped");
   written.push(`language ${language}`);
   written.push(`checker gate@${version}`);
@@ -77,7 +108,8 @@ function ensureIgnore(cwd: string, lines: string[]): void {
   current = current.replace(/^\.gate\/\r?$/m, "");
   const present = new Set(current.split(/\r?\n/));
   const missing = lines.filter((line) => !present.has(line));
-  if (missing.length === 0 && current === (fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "")) return;
+  if (missing.length === 0 && current === (fs.existsSync(target) ? fs.readFileSync(target, "utf8") : ""))
+    return;
   const prefix = current.length === 0 || current.endsWith("\n") ? current : `${current}\n`;
   fs.writeFileSync(target, `${prefix}${missing.join("\n")}\n`);
 }
@@ -124,13 +156,13 @@ function archJson(language: Language): string {
   );
 }
 
-function gateCard(version: string): string {
+function gateCard(archCommand: string): string {
   return `---
 status: approved
 acceptance:
   - node -e "console.error('gate: 请把 GATE.md 的 acceptance 换成这个项目的验收命令'); process.exit(1)"
 architecture:
-  - npx --yes gate@${version} arch
+  - ${archCommand}
 max_attempts: 3
 attempts: 0
 ---
@@ -138,6 +170,37 @@ attempts: 0
 # 检查命令
 
 这里只登记长期检查，不写本次需求。架构规则在 arch.json。
+`;
+}
+
+function invokeScript(): string {
+  return `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const version = fs.readFileSync(path.join(here, "version"), "utf8").trim();
+const homeFile = path.join(here, "home");
+const args = process.argv.slice(2);
+let result;
+if (fs.existsSync(homeFile)) {
+  const home = fs.readFileSync(homeFile, "utf8").trim();
+  const bin = path.join(home, "bin", "gate.js");
+  if (!fs.existsSync(bin)) {
+    console.error(\`gate: .gate/home 指向的检查器不存在：\${bin}\\n请在本机重新运行 gate init，或发布 gate 后删掉 .gate/home。\`);
+    process.exit(2);
+  }
+  result = spawnSync(process.execPath, [bin, ...args], { stdio: "inherit" });
+} else {
+  result = spawnSync("npx", ["--yes", \`gate@\${version}\`, ...args], {
+    stdio: "inherit",
+    shell: true,
+    env: process.env,
+  });
+}
+process.exit(result.status ?? 1);
 `;
 }
 

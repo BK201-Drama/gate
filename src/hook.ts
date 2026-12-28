@@ -120,8 +120,16 @@ export async function runGate(root: string, argv: string[]): Promise<number> {
     fs.writeFileSync(stampPath(), `${JSON.stringify(stamp)}\n`);
   }
 
+  function isGateArch(command: string): boolean {
+    const text = command.trim();
+    if (/^(?:npx(?:\s+(?:--yes|-y))?\s+)?gate(?:@\S+)?\s+arch$/.test(text)) return true;
+    if (/\bgate(?:\.js)?(?:\s|")/.test(text) && /\sarch\s*$/.test(text)) return true;
+    if (/invoke\.mjs\s+arch\s*$/.test(text)) return true;
+    return false;
+  }
+
   function run(command: string) {
-    if (/^(?:npx(?:\s+(?:--yes|-y))?\s+)?gate(?:@\S+)?\s+arch$/.test(command.trim())) {
+    if (isGateArch(command)) {
       const result = checkArchitecture(root);
       return { command, exitCode: result.code, output: result.output.slice(-8000) };
     }
